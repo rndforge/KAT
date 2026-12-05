@@ -533,6 +533,12 @@ impl App {
         }
     }
 
+    /// True while an IQ file or an `--iq-cmd` stream is being decoded in the background. The header
+    /// shows it as a live source so it does not read DISCONNECTED when no radio is attached.
+    pub fn iq_stream_active(&self) -> bool {
+        self.rx.iq_job.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
     /// `:record [path]`, `:record stop`: the selected radio's IQ.
     pub(super) fn cmd_record(&mut self, args: &[&str]) -> Result<()> {
         let Some(i) = self.selected_radio() else {
