@@ -883,7 +883,7 @@ dependencies = [
 [[package]]
 name = "kat-core"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#8c4a0693a748d7018df43cbe9796f0af50270bce"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#cd0e3ee2fa01152ba357a89766b1edfd98c13326"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -900,12 +900,13 @@ dependencies = [
 [[package]]
 name = "kat-radio"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#8c4a0693a748d7018df43cbe9796f0af50270bce"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#cd0e3ee2fa01152ba357a89766b1edfd98c13326"
 dependencies = [
  "anyhow",
  "chrono",
  "dirs",
  "kat-core",
+ "libc",
  "libhackrf",
  "libloading 0.8.9",
  "num-complex",
@@ -949,7 +950,7 @@ checksum = "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"
 [[package]]
 name = "libhackrf"
 version = "0.1.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#8c4a0693a748d7018df43cbe9796f0af50270bce"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#cd0e3ee2fa01152ba357a89766b1edfd98c13326"
 dependencies = [
  "num-complex",
 ]
@@ -1385,7 +1386,7 @@ dependencies = [
 [[package]]
 name = "rtl-sdr-rs"
 version = "0.3.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#8c4a0693a748d7018df43cbe9796f0af50270bce"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Fiq-stream-input#cd0e3ee2fa01152ba357a89766b1edfd98c13326"
 dependencies = [
  "byteorder",
  "log",

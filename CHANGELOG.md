@@ -25,8 +25,17 @@ All notable changes to KAT are documented here.
 
 ### Changed
 
+- **A live IQ stream resumes after a temporary interruption instead of ending.** `kat --iq <fifo>`
+  keeps the FIFO open (non-blocking) across a writer disconnecting and reconnecting, and `--iq-cmd`
+  re-runs its command (after a 1 s delay) when the child exits, so a dropped remote source such as
+  `ssh` reconnects on its own. A regular `--iq <file>` still ends at end-of-file. Stopping the job
+  (`:iq stop`, exit) interrupts the wait at once.
 - **The header shows a live `IQ` status while an IQ file or `--iq-cmd` stream is decoding** with no
   radio attached, instead of `DISCONNECTED`. A real radio's state is unchanged.
+- **The header describes the IQ stream itself** (format, channel and sample rate, e.g.
+  `IQ cs8 | 433.92 MHz | 2.048 MS/s`) in place of the device name, offline frequency and the
+  HackRF `LNA/VGA/AMP` gains, which do not apply to recorded samples. A real radio's columns are
+  unchanged.
 
 ### Fixed
 
