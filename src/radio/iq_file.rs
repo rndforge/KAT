@@ -12,9 +12,10 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,43 @@ pub const MIN_FILE_RATE: u32 = 200_000;
 pub const MAX_FILE_RATE: u32 = 40_000_000;
 /// Lowest centre frequency a PortaPack `.TXT` is believed for (the file-name hints' range).
 const MIN_SIDECAR_CENTRE: u32 = 24_000_000;
+
+/// Reassembles whole IQ samples from a byte stream read in arbitrary-sized chunks. A regular file
+/// read fills the buffer on a sample boundary, but a pipe or FIFO can return any byte count;
+/// without this, a chunk ending mid-sample would drop a byte and swap I/Q for the rest of the
+/// stream. Shared by the headless `--decode` path and the TUI's background IQ job.
+pub(crate) struct IqAligner {
+    bytes_per_sample: usize,
+    /// Bytes of a sample that straddles a chunk boundary (always shorter than one sample).
+    carry: Vec<u8>,
+}
+
+impl IqAligner {
+    pub(crate) fn new(bytes_per_sample: usize) -> Self {
+        Self { bytes_per_sample, carry: Vec::with_capacity(bytes_per_sample) }
+    }
+
+    /// Feed one chunk of raw bytes; calls `on_samples` with spans whose length is a whole multiple
+    /// of `bytes_per_sample`, in order, losing no byte except a trailing partial sample at EOF.
+    pub(crate) fn feed(&mut self, mut bytes: &[u8], mut on_samples: impl FnMut(&[u8])) {
+        let bps = self.bytes_per_sample;
+        if !self.carry.is_empty() {
+            let take = (bps - self.carry.len()).min(bytes.len());
+            self.carry.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.carry.len() < bps {
+                return; // still an incomplete sample
+            }
+            on_samples(&self.carry);
+            self.carry.clear();
+        }
+        let usable = bytes.len() - (bytes.len() % bps);
+        if usable > 0 {
+            on_samples(&bytes[..usable]);
+        }
+        self.carry.extend_from_slice(&bytes[usable..]);
+    }
+}
 
 /// Frequency / rate hints found in a file name.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -247,6 +285,18 @@ pub struct IqFileSpec {
     pub location: Option<crate::capture::GpsFix>,
 }
 
+/// Reject a sample rate the pipeline cannot use (shared by [`IqFileSpec::resolve`] and
+/// [`IqFileSpec::for_stream`]).
+fn check_file_rate(sample_rate: u32) -> Result<(), String> {
+    if sample_rate < MIN_FILE_RATE {
+        return Err(format!("Sample rate {sample_rate} S/s is too low (need ≥ 200 kS/s)"));
+    }
+    if sample_rate > MAX_FILE_RATE {
+        return Err(format!("Sample rate {sample_rate} S/s is too high (KAT takes up to 40 MS/s)"));
+    }
+    Ok(())
+}
+
 impl IqFileSpec {
     /// Build a spec: explicit arguments win, then the capture's sidecar text file, then
     /// file-name hints, then the defaults.
@@ -266,12 +316,7 @@ impl IqFileSpec {
             _ => centre,
         };
         let sample_rate = rate.or(side.rate).or(hints.rate).unwrap_or(DEFAULT_FILE_RATE);
-        if sample_rate < MIN_FILE_RATE {
-            return Err(format!("Sample rate {sample_rate} S/s is too low (need ≥ 200 kS/s)"));
-        }
-        if sample_rate > MAX_FILE_RATE {
-            return Err(format!("Sample rate {sample_rate} S/s is too high (KAT takes up to 40 MS/s)"));
-        }
+        check_file_rate(sample_rate)?;
         let location = side.latitude.zip(side.longitude).map(|(lat, lon)| crate::capture::GpsFix {
             latitude: lat,
             longitude: lon,
@@ -281,6 +326,16 @@ impl IqFileSpec {
             source: "sidecar".to_string(),
         });
         Ok(Self { path, format, centre_hz: centre, target_hz: target, sample_rate, location })
+    }
+
+    /// A spec for a raw IQ stream whose format cannot come from a file extension (stdin, a pipe or
+    /// a FIFO): the format is given explicitly, and frequency and rate come from the arguments or
+    /// the defaults (no sidecar, no name hints). The target equals the centre.
+    pub fn for_stream(format: IqFormat, freq: Option<u32>, rate: Option<u32>, default_freq: u32) -> Result<Self, String> {
+        let centre = freq.unwrap_or(default_freq);
+        let sample_rate = rate.unwrap_or(DEFAULT_FILE_RATE);
+        check_file_rate(sample_rate)?;
+        Ok(Self { path: PathBuf::from("-"), format, centre_hz: centre, target_hz: centre, sample_rate, location: None })
     }
 
     /// Seconds of IQ in `bytes` bytes.
@@ -299,29 +354,74 @@ pub struct IqFileSummary {
     pub cancelled: bool,
 }
 
-/// A file being processed in the background.
+/// A recording file or a live command stream being processed in the background.
 pub struct IqFileJob {
-    pub spec: IqFileSpec,
+    /// What is being read, for the status line: a file name, or the `--iq-cmd` command string.
+    pub label: String,
     progress: Arc<AtomicU32>,
     bursts: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
+    /// The child of an `--iq-cmd` job (`None` for a file); killed on cancel/drop so a piped source
+    /// such as `ssh` does not outlive KAT.
+    child: Mutex<Option<Child>>,
     handle: Option<JoinHandle<Result<IqFileSummary, String>>>,
 }
 
 impl IqFileJob {
-    /// Start processing `spec`; captures go to `events` as `RadioEvent::SignalCaptured`.
+    /// Start processing a recording from its file; captures go to `events` as
+    /// `RadioEvent::SignalCaptured`.
     pub fn spawn(spec: IqFileSpec, events: Sender<RadioEvent>) -> Result<Self, String> {
         let file = std::fs::File::open(&spec.path).map_err(|e| format!("{}: {e}", spec.path.display()))?;
         let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let label = spec.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Self::spawn_reader(spec, label, total, file, None, events)
+    }
+
+    /// Start processing the stdout of `command` (run through `sh -c`) as a raw IQ stream of
+    /// `spec.format`. No file is opened; `spec` carries format, frequency and rate (build it with
+    /// [`IqFileSpec::for_stream`]). The child is killed when the job is cancelled or dropped.
+    pub fn spawn_command(spec: IqFileSpec, command: &str, events: Sender<RadioEvent>) -> Result<Self, String> {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not start `{command}`: {e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "the command produced no stdout".to_string())?;
+        Self::spawn_reader(spec, command.to_string(), 0, stdout, Some(child), events)
+    }
+
+    /// Shared launcher: start the reader thread over `reader` and build the job. `total` is the
+    /// byte length for the progress bar, or 0 for a stream of unknown length (a FIFO or command).
+    fn spawn_reader<R: Read + Send + 'static>(
+        spec: IqFileSpec,
+        label: String,
+        total: u64,
+        reader: R,
+        child: Option<Child>,
+        events: Sender<RadioEvent>,
+    ) -> Result<Self, String> {
         let progress = Arc::new(AtomicU32::new(0));
         let bursts = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (p, b, c, s) = (progress.clone(), bursts.clone(), cancel.clone(), spec.clone());
+        let (p, b, c) = (progress.clone(), bursts.clone(), cancel.clone());
         let handle = std::thread::Builder::new()
             .name("kat-iq-file".to_string())
-            .spawn(move || run(file, total, &s, &p, &b, &c, &events))
+            .spawn(move || run(reader, total, &spec, &p, &b, &c, &events))
             .map_err(|e| e.to_string())?;
-        Ok(Self { spec, progress, bursts, cancel, handle: Some(handle) })
+        Ok(Self { label, progress, bursts, cancel, child: Mutex::new(child), handle: Some(handle) })
+    }
+
+    /// Stop the child of an `--iq-cmd` job and reap it (no-op for a file or an already-exited
+    /// child). Called from both `cancel` and `Drop`; taking the child makes it idempotent.
+    fn kill_child(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
     }
 
     /// Fraction done (0..=1).
@@ -343,6 +443,7 @@ impl IqFileJob {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.kill_child();
     }
 
     /// Wait for the thread and return its result.
@@ -358,11 +459,12 @@ impl IqFileJob {
 impl Drop for IqFileJob {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.kill_child();
     }
 }
 
-fn run(
-    mut file: std::fs::File,
+fn run<R: Read>(
+    mut reader: R,
     total: u64,
     spec: &IqFileSpec,
     progress: &AtomicU32,
@@ -406,19 +508,31 @@ fn run(
         bursts_found.store(n_bursts, Ordering::Relaxed);
         true
     };
+    // A FIFO or pipe (`kat --iq <fifo>`) returns arbitrary byte counts, so regroup the stream into
+    // whole samples before the pipeline; a regular file reads on sample boundaries and is a no-op.
+    let mut aligner = IqAligner::new(spec.format.bytes_per_sample());
     let mut cancelled = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", spec.path.display()))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("{}: {e}", spec.path.display()))?;
         if n == 0 {
             break;
         }
         done += n as u64;
-        let bs = pipeline.process(&buf[..n], spec.format);
-        if !emit(bs) {
+        let mut stopped = false;
+        aligner.feed(&buf[..n], |samples| {
+            if stopped {
+                return;
+            }
+            let bs = pipeline.process(samples, spec.format);
+            if !emit(bs) {
+                stopped = true;
+            }
+        });
+        if stopped {
             cancelled = true;
             break;
         }
@@ -469,6 +583,28 @@ pub fn is_iq_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The IQ chunk reassembler never loses or misaligns a sample, whatever the read sizes a pipe
+    /// hands back (a regular file always reads on a boundary; a pipe or FIFO does not).
+    #[test]
+    fn iq_aligner_keeps_samples_aligned_across_chunks() {
+        for bps in [2usize, 4, 8] {
+            // 251 bytes: not a multiple of any of the sample sizes, so there is always a tail.
+            let data: Vec<u8> = (0..251u32).map(|b| b as u8).collect();
+            for chunk in [1usize, 2, 3, 5, 7, 64, 251] {
+                let mut aligner = IqAligner::new(bps);
+                let mut seen: Vec<u8> = Vec::new();
+                for part in data.chunks(chunk) {
+                    aligner.feed(part, |s| {
+                        assert_eq!(s.len() % bps, 0, "span not sample-aligned (bps {bps}, chunk {chunk})");
+                        seen.extend_from_slice(s);
+                    });
+                }
+                let whole = data.len() - data.len() % bps;
+                assert_eq!(seen, data[..whole], "bps {bps}, chunk {chunk}");
+            }
+        }
+    }
 
     #[test]
     fn name_hints() {

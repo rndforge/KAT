@@ -2,6 +2,35 @@
 
 All notable changes to KAT are documented here.
 
+## [Unreleased]
+
+### Added
+
+- **`kat --decode` reads from stdin, a pipe or a FIFO.** A path of `-` reads from stdin; a FIFO,
+  `/dev/stdin` or a process substitution given as a path works too (any existing non-directory
+  path is now decoded as a single input, not just a regular file). By default the input is a
+  Flipper `.sub` capture (`cat fob.sub | kat --decode -`).
+- **`--iq-format <cs8|cu8|cs16|cf32>` decodes a raw IQ stream** that carries no extension, so live
+  or piped IQ can be decoded without a file:
+  `hackrf_transfer -r - -f 433920000 -s 2000000 | kat --decode - --iq-format cs8`
+  (`--freq`/`--rate` as usual; defaults 433.92 MHz, 2 MS/s). The IQ reader now carries samples
+  across read boundaries, so a pipe returning an odd byte count no longer misaligns I/Q.
+- **`--iq-cmd '<command>'` opens the TUI on a live IQ stream from a command's stdout** (run through
+  `sh -c`), an alternative to a named FIFO for remote or live sources:
+  `kat --iq-cmd 'ssh host hackrf_transfer -r - -f 433920000 -s 2000000' --iq-format cs8`.
+  Needs `--iq-format` (the stream has no extension); the command is stopped on `:iq stop` and when
+  KAT exits.
+- **`kat --iq` accepts a named FIFO**, not only a regular file, so a live stream can be fed to the
+  TUI through a FIFO (`mkfifo /tmp/iq.cs8; ssh … >/tmp/iq.cs8 & kat --iq /tmp/iq.cs8`).
+
+### Fixed
+
+- **IQ reading no longer drops a sample straddling a 1 MiB read boundary.** Harmless for files
+  (reads land on a boundary) but it would have corrupted a pipe/FIFO stream. Applies to both the
+  headless `--decode` path and the TUI's background IQ job (`kat --iq <fifo>`, `:iq`, `:load`), so
+  feeding the app a live stream through a named FIFO (`mkfifo /tmp/iq.cs8; ssh … >/tmp/iq.cs8 &
+  kat --iq /tmp/iq.cs8`) stays sample-aligned.
+
 ## [1.60.1] - 2026-12-17
 
 Jaguar Land Rover: KAT now labels 2016-and-newer keyless fobs' buttons correctly, and keeps a fob's

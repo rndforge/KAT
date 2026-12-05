@@ -498,6 +498,41 @@ impl App {
         }
     }
 
+    /// Stream the stdout of `command` (`--iq-cmd`, run via `sh -c`) through the IQ pipeline as raw
+    /// `format` samples. Like [`App::start_iq_file`] but the source is a live process, not a file,
+    /// so there is no extension (hence the explicit `format`) and no length (the progress bar stays
+    /// at 0). The child is killed when the job is stopped (`:iq stop`) or KAT exits.
+    pub fn start_iq_command(&mut self, command: String, format: IqFormat, freq: Option<u32>, rate: Option<u32>) {
+        self.last_error = None;
+        if self.rx.iq_job.as_ref().is_some_and(|j| !j.is_finished()) {
+            self.last_error = Some("An IQ file is already being processed (:iq stop)".to_string());
+            return;
+        }
+        let spec = match IqFileSpec::for_stream(format, freq, rate, self.frequency()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.last_error = Some(e);
+                return;
+            }
+        };
+        let desc = format!(
+            "`{}` ({} MHz, {:.3} MS/s, {})",
+            command,
+            format_mhz(spec.target_hz),
+            spec.sample_rate as f64 / 1e6,
+            spec.format.extension()
+        );
+        match IqFileJob::spawn_command(spec, &command, self.radio_event_tx.clone()) {
+            Ok(job) => {
+                self.rx.iq_captures_before = self.captures.len();
+                self.rx.iq_job = Some(job);
+                self.status_message = Some(format!("IQ command: {desc}"));
+                tracing::info!("Processing IQ command {desc}");
+            }
+            Err(e) => self.last_error = Some(e),
+        }
+    }
+
     /// `:record [path]`, `:record stop`: the selected radio's IQ.
     pub(super) fn cmd_record(&mut self, args: &[&str]) -> Result<()> {
         let Some(i) = self.selected_radio() else {
@@ -659,7 +694,7 @@ impl App {
     pub fn poll_rx(&mut self) {
         if self.rx.iq_job.as_ref().is_some_and(|j| j.is_finished()) {
             let job = self.rx.iq_job.take().expect("finished job");
-            let name = job.spec.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = job.label.clone();
             match job.join() {
                 Ok(sum) => {
                     // The job's last captures may still be queued: take them in before counting.
