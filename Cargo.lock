@@ -903,6 +903,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "flate2",
+ "libc",
  "libhackrf",
  "libloading 0.8.9",
  "num-complex",

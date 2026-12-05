@@ -12,7 +12,7 @@ use super::{App, RadioDevice, RadioState};
 use crate::capture::{Capture, OnAir};
 use crate::radio::dsp::IqFormat;
 use crate::radio::hopper::{fob_not_heard, format_mhz, parse_frequency_list, HopPlan, DECODE_PAUSE_DWELLS};
-use crate::radio::iq_file::{find_file, parse_frequency_arg, parse_rate_arg, IqFileJob, IqFileSpec};
+use crate::radio::iq_file::{find_file, parse_frequency_arg, parse_rate_arg, IqFileJob, IqFileSpec, IqStreamInfo};
 use crate::radio::recorder::{recording_file_name, resolve_record_path, RecordingStatus, RecordingSummary};
 use crate::radio::rx::lo_for;
 use crate::plural;
@@ -537,6 +537,13 @@ impl App {
     /// shows it as a live source so it does not read DISCONNECTED when no radio is attached.
     pub fn iq_stream_active(&self) -> bool {
         self.rx.iq_job.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
+    /// The decoding parameters of the running IQ job, for the header (frequency, rate, format).
+    /// `None` when no IQ job runs, so the header falls back to the radio/offline values only when
+    /// there is no live stream to describe.
+    pub fn iq_stream_info(&self) -> Option<IqStreamInfo> {
+        self.rx.iq_job.as_ref().filter(|j| !j.is_finished()).map(|j| j.info)
     }
 
     /// `:record [path]`, `:record stop`: the selected radio's IQ.
