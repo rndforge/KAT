@@ -23,6 +23,11 @@ All notable changes to KAT are documented here.
 - **`kat --iq` accepts a named FIFO**, not only a regular file, so a live stream can be fed to the
   TUI through a FIFO (`mkfifo /tmp/iq.cs8; ssh … >/tmp/iq.cs8 & kat --iq /tmp/iq.cs8`).
 
+### Changed
+
+- **The header shows a live `IQ` status while an IQ file or `--iq-cmd` stream is decoding** with no
+  radio attached, instead of `DISCONNECTED`. A real radio's state is unchanged.
+
 ### Fixed
 
 - **IQ reading no longer drops a sample straddling a 1 MiB read boundary.** Harmless for files

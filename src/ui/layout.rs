@@ -344,6 +344,18 @@ fn state_style(state: RadioState) -> (&'static str, Style) {
     }
 }
 
+/// The header's status symbol, colour and label. An IQ file or `--iq-cmd` stream is a live source
+/// even with no radio attached, so it reads as a green "IQ" instead of DISCONNECTED (the state
+/// when no radio is present); a real radio's state is shown unchanged.
+fn header_status(radio_state: RadioState, iq_active: bool) -> (&'static str, Style, String) {
+    if iq_active && radio_state == RadioState::Disconnected {
+        ("●", Style::default().fg(Color::Green), "IQ".to_string())
+    } else {
+        let (symbol, style) = state_style(radio_state);
+        (symbol, style, radio_state.to_string())
+    }
+}
+
 /// " ● REC 1.2 MB" while `radio` records (with dropped buffers, if any).
 fn rec_text(radio: Option<&Radio>) -> String {
     radio
@@ -372,11 +384,11 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         render_radios_header(frame, area, app);
         return;
     }
-    let radio_state = app.radio_state();
-    let (status_symbol, status_style) = state_style(radio_state);
+    let (status_symbol, status_style, state_label) =
+        header_status(app.radio_state(), app.iq_stream_active());
     let selected = app.selected_radio();
     let radio = selected.map(|i| &app.radios()[i]);
-    let state = format!("{} {}", status_symbol, radio_state);
+    let state = format!("{} {}", status_symbol, state_label);
     // Recording indicator (raw IQ being written to disk), right after the state
     let rec = rec_text(radio);
     let device = app.radio_device_name().unwrap_or("No device");
@@ -1181,6 +1193,19 @@ mod tests {
         assert!(narrow.iter().all(|l| text::width(l) <= 40 && l.contains("MHz") && !l.contains("LNA")), "{narrow:#?}");
         let compact = strings(&radios_compact_line(&cols, 60));
         assert!(compact.contains("1 ● 433.92") && compact.contains("▸2 ○ 315.00") && compact.contains("3 ○ 868.35"), "{compact}");
+    }
+
+    /// The header reads a live green "IQ" while a file / `--iq-cmd` stream decodes with no radio,
+    /// not DISCONNECTED; an attached radio's state is never overridden.
+    #[test]
+    fn iq_stream_shows_as_connected_in_the_header() {
+        let (symbol, _, label) = header_status(RadioState::Disconnected, true);
+        assert_eq!((symbol, label.as_str()), ("●", "IQ"));
+        // No stream: the plain radio state.
+        assert_eq!(header_status(RadioState::Disconnected, false).2, "DISCONNECTED");
+        // A real radio is shown as itself even if an IQ job also runs.
+        assert_eq!(header_status(RadioState::Receiving, true).2, "RX");
+        assert_eq!(header_status(RadioState::Idle, false).2, "IDLE");
     }
 
     /// Each radio's meter column fits inside the bar's borders.
