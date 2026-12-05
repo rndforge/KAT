@@ -1,0 +1,13 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/).
+#
+# Guard against a hung test blocking the whole run. A deadlocked test (e.g. a
+# thread stuck in a blocking syscall) would otherwise never return and stall
+# `cargo nextest run` indefinitely, exactly as a Flipper fake-console deadlock
+# once did with plain `cargo test`.
+
+[profile.default]
+# Flag a test still running after 60 s as slow (printed as SLOW), and hard-kill
+# it after 3 such periods (180 s). The full suite runs in ~4 min across all
+# threads, so no single test comes close to 180 s — only a true hang trips this.
+# Raise `terminate-after` if a legitimately long test is ever killed.
+slow-timeout = { period = "60s", terminate-after = 3 }
