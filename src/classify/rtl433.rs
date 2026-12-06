@@ -18,6 +18,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::ook::to_ook;
@@ -71,8 +72,8 @@ impl fmt::Display for Version {
     }
 }
 
-/// One message rtl_433 decoded.
-#[derive(Debug, Clone, PartialEq)]
+/// One message rtl_433 decoded. A capture keeps its messages in the session file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     /// The decoder's number (rtl_433's `-R`), e.g. 91 for inFactory-TH.
     pub protocol: u16,

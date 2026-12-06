@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::mapping::{class_of, DeviceClass};
@@ -45,33 +46,44 @@ pub const WINDOW: Duration = Duration::seconds(600);
 /// several captures is one sighting).
 pub const MIN_GAP: Duration = Duration::seconds(20);
 
-/// Why a capture may be hidden.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Verdict<'m> {
+/// Why a capture may be hidden. A message is named by its place in the capture's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Verdict {
     /// The capture holds this message twice or more.
-    Repeated(&'m Message),
+    Repeated(usize),
     /// This message's device was seen in at least two earlier captures.
-    KnownDevice(&'m Message),
+    KnownDevice(usize),
+    /// The capture is the other demodulator path's copy of a burst whose capture (this ID) is
+    /// hidden by one of the rules above, and holds nothing that may not be hidden
+    /// ([may_hide_copy]). [judge] never gives it: the app, which knows both captures, does.
+    CopyOf(u32),
 }
 
 /// Whether a capture received at `at`, with these messages, may be hidden, and why: Repeated
 /// before Known device; never with a message of a model that may not be hidden. The capture's
 /// devices are recorded in `log` either way.
-pub fn judge<'m>(messages: &'m [Message], at: DateTime<Utc>, log: &mut SightingLog) -> Option<Verdict<'m>> {
+pub fn judge(messages: &[Message], at: DateTime<Utc>, log: &mut SightingLog) -> Option<Verdict> {
     let repeated = repeated_message(messages).map(Verdict::Repeated);
     let known = log.sight(messages, at).map(Verdict::KnownDevice);
-    if !messages.iter().all(|m| filterable(&m.model)) {
+    if !may_hide_copy(messages) {
         return None;
     }
     repeated.or(known)
 }
 
+/// Whether a capture with these messages may be hidden as the copy of a hidden one
+/// ([Verdict::CopyOf]): every message is of a filterable model. Also when rtl_433 decoded
+/// nothing from it (the FM path's pulses of an OOK sensor often give nothing).
+pub fn may_hide_copy(messages: &[Message]) -> bool {
+    messages.iter().all(|m| filterable(&m.model))
+}
+
 /// The first message of a filterable model that the capture holds twice or more, its
 /// [PER_REPEAT_FIELDS] left out of the comparison.
-pub fn repeated_message(messages: &[Message]) -> Option<&Message> {
-    messages.iter().enumerate().find_map(|(i, m)| {
+pub fn repeated_message(messages: &[Message]) -> Option<usize> {
+    messages.iter().enumerate().position(|(i, m)| {
         let repeated = messages[i + 1..].iter().any(|other| same_message(m, other));
-        (filterable(&m.model) && repeated).then_some(m)
+        filterable(&m.model) && repeated
     })
 }
 
@@ -133,9 +145,10 @@ impl SightingLog {
     /// For a capture at `at`: the first message whose device was seen in at least two earlier
     /// captures within [WINDOW], each [MIN_GAP] or more after the one before, with `at` [MIN_GAP]
     /// or more after the last of them. Then records the capture's devices as seen at `at`.
-    pub fn sight<'m>(&mut self, messages: &'m [Message], at: DateTime<Utc>) -> Option<&'m Message> {
-        let devices: Vec<(&Message, Device)> = messages.iter().filter_map(|m| Some((m, device(m)?))).collect();
-        let known = devices.iter().find(|(_, d)| self.is_known(d, at)).map(|(m, _)| *m);
+    pub fn sight(&mut self, messages: &[Message], at: DateTime<Utc>) -> Option<usize> {
+        let devices: Vec<(usize, Device)> =
+            messages.iter().enumerate().filter_map(|(i, m)| Some((i, device(m)?))).collect();
+        let known = devices.iter().find(|(_, d)| self.is_known(d, at)).map(|&(i, _)| i);
         for (_, d) in devices {
             self.record(d, at);
         }
@@ -191,7 +204,21 @@ mod tests {
     #[test]
     fn a_message_held_twice_is_repeated() {
         let messages = [nexus(185, 3.5), nexus(185, 3.5)];
-        assert_eq!(repeated_message(&messages), Some(&messages[0]));
+        assert_eq!(repeated_message(&messages), Some(0));
+    }
+
+    #[test]
+    fn a_repeated_message_is_named_by_its_place() {
+        let messages = [nexus(87, 3.5), nexus(185, 3.5), nexus(185, 3.5)];
+        assert_eq!(repeated_message(&messages), Some(1));
+    }
+
+    #[test]
+    fn a_copy_may_be_hidden_only_with_nothing_but_filterable_models() {
+        assert!(may_hide_copy(&[]), "rtl_433 decoded nothing from it");
+        assert!(may_hide_copy(&[nexus(185, 3.5)]));
+        assert!(!may_hide_copy(&[nexus(185, 3.5), message("Generic-Remote", json!({"id": 4660}))]));
+        assert!(!may_hide_copy(&[message("Some-Future-Sensor", json!({"id": 7}))]));
     }
 
     #[test]
@@ -210,7 +237,7 @@ mod tests {
     fn repeats_that_differ_only_in_their_number_are_repeated() {
         let wt450 = |seq: u64| message("WT450-TH", json!({"id": 1, "channel": 2, "seq": seq, "temperature_C": 18.7}));
         let messages = [wt450(0), wt450(1), wt450(2)];
-        assert_eq!(repeated_message(&messages), Some(&messages[0]));
+        assert_eq!(repeated_message(&messages), Some(0));
     }
 
     #[test]
@@ -247,7 +274,7 @@ mod tests {
         assert_eq!(log.sight(&[nexus(185, 3.5)], t(0)), None);
         assert_eq!(log.sight(&[nexus(185, 3.5)], t(58)), None);
         let third = [nexus(185, 3.6)];
-        assert_eq!(log.sight(&third, t(116)), Some(&third[0]));
+        assert_eq!(log.sight(&third, t(116)), Some(0));
     }
 
     #[test]
@@ -296,10 +323,10 @@ mod tests {
     fn judge_prefers_repeated_and_records_the_devices_either_way() {
         let mut log = SightingLog::new();
         let twice = [nexus(185, 3.5), nexus(185, 3.5)];
-        assert_eq!(judge(&twice, t(0), &mut log), Some(Verdict::Repeated(&twice[0])));
-        assert_eq!(judge(&twice, t(60), &mut log), Some(Verdict::Repeated(&twice[0])));
+        assert_eq!(judge(&twice, t(0), &mut log), Some(Verdict::Repeated(0)));
+        assert_eq!(judge(&twice, t(60), &mut log), Some(Verdict::Repeated(0)));
         let once = [nexus(185, 3.5)];
-        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(&once[0])));
+        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(0)));
     }
 
     #[test]
@@ -313,7 +340,7 @@ mod tests {
         assert_eq!(judge(&with_unknown, t(60), &mut log), None);
         // Their sensor sightings still count for later captures.
         let once = [nexus(185, 3.5)];
-        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(&once[0])));
+        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(0)));
     }
 
     #[test]
