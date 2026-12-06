@@ -14,7 +14,7 @@ mod update;
 // The signal core: decoders and encoders, file formats, keys and analysis.
 #[cfg(feature = "gpu")]
 use kat_core::gpu;
-use kat_core::{analysis, capture, export, keystore, protocols, vuln_db};
+use kat_core::{analysis, capture, classify, export, keystore, protocols, vuln_db};
 // The radios, and the core's receive pipeline and waveforms.
 use kat_radio as radio;
 
