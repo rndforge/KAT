@@ -395,6 +395,17 @@ impl Capture {
         }
     }
 
+    /// Whether `other` holds the same received burst from the other demodulator path: the AM and
+    /// the FM capture of one burst ([RfMeasurement::both_paths]) have the same receive session and
+    /// start on the air.
+    pub fn same_burst_other_path(&self, other: &Capture) -> bool {
+        let same_start = match (self.on_air, other.on_air) {
+            (Some(a), Some(b)) => a.session == b.session && a.start_us == b.start_us,
+            _ => false,
+        };
+        self.id != other.id && self.received_rf != other.received_rf && same_start
+    }
+
     /// Whether the capture has a known vulnerability: it can be re-encoded, or its vehicle (set
     /// with `i`) matches a CVE.
     pub fn vuln_found(&self) -> bool {

@@ -219,16 +219,7 @@ impl App {
     /// Where the capture's pulses came from and what is known of the RF side.
     fn analysis_source(&self, c: &Capture) -> Source {
         // The same burst on the other demodulator path, when it is still in the list.
-        let sibling = c.on_air.and_then(|on| {
-            self.captures
-                .iter()
-                .find(|o| {
-                    o.id != c.id
-                        && o.received_rf != c.received_rf
-                        && o.on_air.is_some_and(|other| other.session == on.session && other.start_us == on.start_us)
-                })
-                .map(|o| o.id)
-        });
+        let sibling = self.captures.iter().find(|o| c.same_burst_other_path(o)).map(|o| o.id);
         Source { sibling, ..source_of(c) }
     }
 
