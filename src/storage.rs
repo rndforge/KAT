@@ -97,13 +97,11 @@ pub struct Config {
 
     // [rtl433]
     /// Run rtl_433 on every unknown capture in the background, to hide the sensors among them
-    /// (`enabled`; off by default: rtl_433 is a separate program).
+    /// (`enabled`; off by default: rtl_433 is a separate program). `:rtl433 show` and
+    /// `:rtl433 hide` switch the hiding while KAT runs.
     pub rtl433_enabled: bool,
     /// The rtl_433 program (`program`): a name looked up in PATH, or a path.
     pub rtl433_program: PathBuf,
-    /// The list hides the captures rtl_433 shows to be sensors (`hide_sensors`); `:rtl433 show`
-    /// and `:rtl433 hide` switch while KAT runs.
-    pub rtl433_hide_sensors: bool,
 }
 
 impl Config {
@@ -138,7 +136,6 @@ impl Config {
             session_autosave: true,
             rtl433_enabled: false,
             rtl433_program: PathBuf::from("rtl_433"),
-            rtl433_hide_sensors: true,
         }
     }
 
@@ -227,7 +224,6 @@ impl Config {
 
         let rtl433_enabled = r.bool("rtl433", "enabled", defaults.rtl433_enabled);
         let rtl433_program = r.text("rtl433", "program").map(|s| expand_tilde(&s)).unwrap_or(defaults.rtl433_program);
-        let rtl433_hide_sensors = r.bool("rtl433", "hide_sensors", defaults.rtl433_hide_sensors);
 
         let config = Self {
             export_directory,
@@ -256,7 +252,6 @@ impl Config {
             session_autosave,
             rtl433_enabled,
             rtl433_program,
-            rtl433_hide_sensors,
         };
         (config, r.warnings)
     }
@@ -386,15 +381,12 @@ session_autosave = {session_autosave}
 ; meters among them. Such a capture is hidden from the list and marked Sensor when rtl_433 decodes
 ; the same message from it twice, or a device it decoded from two earlier captures in the last
 ; 10 minutes. What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT
-; does not know, is never hidden, and nothing is deleted.
+; does not know, is never hidden, and nothing is deleted: :rtl433 show lists the sensors,
+; :rtl433 hide hides them again.
 enabled = {rtl433_enabled}
 
 ; The rtl_433 program: a name looked up in PATH, or its path (~ for the home directory).
 program = {rtl433_program}
-
-; Hide the captures rtl_433 shows to be sensors (true), or only mark them (false).
-; :rtl433 show and :rtl433 hide switch while KAT runs.
-hide_sensors = {rtl433_hide_sensors}
 {radio_sections}"#,
             path = path.display(),
             export_dir = export_str,
@@ -438,7 +430,6 @@ hide_sensors = {rtl433_hide_sensors}
             session_autosave = self.session_autosave,
             rtl433_enabled = self.rtl433_enabled,
             rtl433_program = self.rtl433_program.to_string_lossy(),
-            rtl433_hide_sensors = self.rtl433_hide_sensors,
         );
 
         fs::write(path, content)
@@ -610,7 +601,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     ("export", &["default_format", "include_raw_pairs"]),
     ("session", &["session_autosave"]),
-    ("rtl433", &["enabled", "program", "hide_sensors"]),
+    ("rtl433", &["enabled", "program"]),
 ];
 
 /// Receive frequencies `default_frequency` may name: the range `:freq` accepts.
@@ -1032,21 +1023,19 @@ mod config_warning_tests {
         assert!(text.contains("keeloq_mfcodes_user") && text.contains("nice_flor_s.bin"));
     }
 
-    /// `[rtl433]` is off by default (rtl_433 is a program of its own), looks for `rtl_433` in PATH
-    /// and hides sensors; what the user sets is read, and written back as set.
+    /// `[rtl433]` is off by default (rtl_433 is a program of its own) and looks for `rtl_433` in
+    /// PATH; what the user sets is read, and written back as set.
     #[test]
     fn rtl433_settings() {
         let (cfg, warnings) = parse("");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!cfg.rtl433_enabled);
         assert_eq!(cfg.rtl433_program, PathBuf::from("rtl_433"));
-        assert!(cfg.rtl433_hide_sensors);
 
-        let (cfg, warnings) = parse("[rtl433]\nenabled = on\nprogram = /opt/rtl 433/bin/rtl_433\nhide_sensors = no\n");
+        let (cfg, warnings) = parse("[rtl433]\nenabled = on\nprogram = /opt/rtl 433/bin/rtl_433\n");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(cfg.rtl433_enabled);
         assert_eq!(cfg.rtl433_program, PathBuf::from("/opt/rtl 433/bin/rtl_433"));
-        assert!(!cfg.rtl433_hide_sensors);
 
         let dir = std::env::temp_dir().join(format!("kat_cfg_rtl433_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1056,10 +1045,7 @@ mod config_warning_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (back, warnings) = Config::parse_ini(&text, &dir);
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(
-            (back.rtl433_enabled, back.rtl433_program, back.rtl433_hide_sensors),
-            (true, PathBuf::from("/opt/rtl 433/bin/rtl_433"), false)
-        );
+        assert_eq!((back.rtl433_enabled, back.rtl433_program), (true, PathBuf::from("/opt/rtl 433/bin/rtl_433")));
 
         let (_, warnings) = parse("[rtl433]\nenable = on\n");
         assert_eq!(warnings, ["config.ini: [rtl433] enable is not a KAT setting; ignored"]);

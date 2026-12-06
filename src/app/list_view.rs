@@ -199,8 +199,8 @@ pub struct ListView {
     /// The filter as typed; empty: every capture is shown.
     pub filter: String,
     pub sort: Sort,
-    /// The captures rtl_433 shows to be sensors are not shown ([Capture::hidden_by_rtl433]; config
-    /// `[rtl433] hide_sensors`, `:rtl433 show|hide`).
+    /// The captures rtl_433 shows to be sensors are not shown ([Capture::hidden_by_rtl433]; on with
+    /// config `[rtl433] enabled`, switched by `:rtl433 show|hide`).
     pub hide_sensors: bool,
     /// While the filter is typed (`/`): the filter and the selected capture's ID from before,
     /// which Esc goes back to.
