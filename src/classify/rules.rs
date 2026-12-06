@@ -14,6 +14,12 @@
 //!   device id count (present and not 0): mislabels in the corpus that recurred across
 //!   recordings had none, or id 0.
 //!
+//!   Accepted risk: X3 also trusts decoders that check no checksum (Nexus-TH among them). If such
+//!   a decoder gives a fixed-code remote the same wrong id every time, X3 hides that remote from
+//!   the third press on (each at least [MIN_GAP] apart, within [WINDOW]). Leaving those decoders
+//!   out would cut the hidden share in the live data from 55 % to 40 %, nearly all of it Nexus-TH;
+//!   hiding only filters the view and can be turned off, so the rule keeps them.
+//!
 //! A capture that also holds a message of a model that may not be hidden (a remote, an alarm
 //! system device, a model the table does not know) stays visible whatever the rules say: rtl_433
 //! saw something in it that is no sensor. In the live data no capture held both.
