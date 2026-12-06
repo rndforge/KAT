@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for an rtl_433 whose decode run fails, in KAT's tests: it exits with status 3 and an
+# error on stderr, without reading its input.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+echo "fake failure" >&2
+exit 3

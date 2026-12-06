@@ -4,5 +4,8 @@
 //! stay unclassified. rtl_433 runs as a separate program; nothing of it is linked in.
 //!
 //! - [ook]: a capture's level/duration pairs as rtl_433 pulse data (`.ook` text).
+//! - [rtl433]: runs rtl_433 on pulse data and reads the messages it decodes.
 
 pub mod ook;
+#[allow(dead_code)] // its caller, the classifier job, is not wired in yet
+pub mod rtl433;

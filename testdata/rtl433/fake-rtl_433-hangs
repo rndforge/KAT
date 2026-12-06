@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for an rtl_433 whose decode run never ends, in KAT's tests. exec, so that stopping
+# this process stops the sleep (no child keeps the pipes open).
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+exec sleep 60

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for a wrapper script around an rtl_433 that never ends, in KAT's tests: the script
+# does not exec, so its child (the sleep) holds the pipes and has to be stopped with it.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+sleep 60
