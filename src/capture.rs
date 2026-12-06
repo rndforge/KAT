@@ -157,6 +157,21 @@ pub struct Capture {
     /// deliberately kept out of session state, which stores only the decoded pulses (it is large).
     #[serde(skip)]
     pub iq: Option<BurstIq>,
+    /// What rtl_433 made of an unknown capture (config `[rtl433]`, `crate::classify`); None until
+    /// it ran. Kept in the session file, so a capture is run once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtl433: Option<Rtl433Outcome>,
+}
+
+/// rtl_433's messages for a capture, and whether they let the list hide it
+/// ([crate::classify::rules]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rtl433Outcome {
+    /// What rtl_433 decoded from the capture's pulses, in its order; empty: nothing.
+    pub messages: Vec<crate::classify::rtl433::Message>,
+    /// Why the list may hide the capture; None: it stays in view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<crate::classify::rules::Verdict>,
 }
 
 /// The RF side of a received burst, as KAT's receive pipeline measured it (`radio::pipeline`). The
@@ -305,6 +320,7 @@ impl Capture {
             measured: None,
             location: None,
             iq: None,
+            rtl433: None,
         }
     }
 
@@ -389,10 +405,20 @@ impl Capture {
     pub fn status_label(&self) -> &'static str {
         match self.status {
             _ if self.own_tx.is_some() => "Own TX",
+            _ if self.hidden_by_rtl433().is_some() => "Sensor",
             CaptureStatus::EncoderCapable => "Encode",
             CaptureStatus::Decoded => "Decoded",
             CaptureStatus::Unknown => "Unknown",
         }
+    }
+
+    /// Why the list may hide this capture: an unknown signal that rtl_433's messages show to be a
+    /// sensor ([Rtl433Outcome::hidden]). None for any other capture, and for KAT's own transmission.
+    pub fn hidden_by_rtl433(&self) -> Option<crate::classify::rules::Verdict> {
+        if self.status != CaptureStatus::Unknown || self.own_tx.is_some() {
+            return None;
+        }
+        self.rtl433.as_ref()?.hidden
     }
 
     /// Whether `other` holds the same received burst from the other demodulator path: the AM and

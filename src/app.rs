@@ -154,6 +154,8 @@ mod list_view;
 pub use list_view::{Column, ListView, Sort};
 mod fob_matching;
 mod persistence;
+/// rtl_433 hides the sensors among the unknown captures (config `[rtl433]`, `:rtl433`)
+mod rtl433;
 
 /// Input mode for the application
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,6 +642,8 @@ pub struct App {
     // -- v1.5: saved session, saved-fob matching, timing analysis --
     /// Session autosave/restore (app/persistence.rs)
     session: persistence::SessionState,
+    /// rtl_433's classifier job and what it was given (app/rtl433.rs)
+    rtl433: rtl433::Rtl433State,
     /// Saved .fob index and per-capture matches (app/fob_matching.rs)
     saved_fobs: fob_matching::SavedFobState,
     /// Open Analyze overlay (app/analyze_view.rs)
@@ -800,6 +804,7 @@ impl App {
             load_browser_scroll: 0,
             load_browser_entries: Vec::new(),
             session: persistence::SessionState::default(),
+            rtl433: rtl433::Rtl433State::default(),
             saved_fobs: fob_matching::SavedFobState::default(),
             analyze_view: None,
             compare_view: None,
@@ -813,6 +818,10 @@ impl App {
         }
         // Saved-session restore prompt, session writer, saved-fob index (app/persistence.rs).
         app.init_app_extensions();
+        // rtl_433's classifier job, when enabled (app/rtl433.rs).
+        // Off, rtl_433 hides nothing, not even the sensors it found in an earlier run.
+        app.list_view.hide_sensors = app.storage.config.rtl433_enabled && app.storage.config.rtl433_hide_sensors;
+        app.start_rtl433();
         for msg in [user_keystore_msg, hitag2_keys_msg, faac_slh_seeds_msg, jlr_keys_msg, audi_bcm2_keys_msg, bmw_cas3_keys_msg, bmw_cas4_keys_msg, psa_bsi_key_msg, psa_2button_key_msg, remote_tags_msg].into_iter().flatten() {
             tracing::info!("{msg}");
             app.status_message.get_or_insert(msg);
@@ -922,6 +931,7 @@ impl App {
             // What the list shows, and in which order (app/list_view.rs)
             "filter" => self.filter_command(rest),
             "sort" => self.sort_command(&args),
+            "rtl433" | "rtl_433" => self.rtl433_command(&args),
             "radios" => self.cmd_radios(),
             "radio" => self.cmd_radio(&args),
             "txradio" => self.cmd_txradio(&args),
@@ -1416,6 +1426,8 @@ impl App {
                 RadioEvent::StateChanged(_) => {}
             }
         }
+        // rtl_433's answers into the captures, new unknown captures to it (app/rtl433.rs).
+        self.rtl433_tick();
         // Saved-fob matching of new captures + session autosave (app/persistence.rs).
         self.poll_app_extensions();
         Ok(())
@@ -2279,6 +2291,7 @@ impl App {
             measured: None,
             location: None,
             iq: None,
+            rtl433: None,
         };
         self.next_capture_id += 1;
         self.captures.push(capture);

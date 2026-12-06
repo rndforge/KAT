@@ -59,7 +59,6 @@ struct PulseGap {
 
 /// The pairs as rtl_433 pulse data, one block per package (see the module doc). `freq_hz` goes
 /// into each block's `;freq1` line, which rtl_433 only reports back. No pulse gives empty text.
-#[allow(dead_code)] // its caller, the rtl_433 classifier, is not wired in yet
 pub fn to_ook(pairs: &[StoredLevelDuration], freq_hz: u32) -> String {
     let mut text = String::new();
     for package in packages(pairs) {

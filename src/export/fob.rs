@@ -472,6 +472,7 @@ fn import_fob_v2(fob: &FobFile, next_id: u32) -> Result<Capture> {
                 samples,
             })
         }),
+        rtl433: None,
     })
 }
 
@@ -553,6 +554,7 @@ fn import_fob_v1(fob: &FobFileV1, next_id: u32) -> Result<Capture> {
         measured: None,
         location: None,
         iq: None,
+        rtl433: None,
     })
 }
 

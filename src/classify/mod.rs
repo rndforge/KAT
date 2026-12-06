@@ -9,12 +9,8 @@
 //! - [rules]: when rtl_433's messages for a capture count, so that the capture may be hidden.
 //! - [job]: the background thread that runs rtl_433 on captures and judges its messages.
 
-#[allow(dead_code)] // its caller, the app, is not wired in yet
 pub mod job;
-#[allow(dead_code)] // its caller, the classifier job, is not wired in yet
 pub mod mapping;
 pub mod ook;
-#[allow(dead_code)] // its caller, the classifier job, is not wired in yet
 pub mod rtl433;
-#[allow(dead_code)] // its caller, the classifier job, is not wired in yet
 pub mod rules;
