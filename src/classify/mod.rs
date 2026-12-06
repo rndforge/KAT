@@ -6,9 +6,12 @@
 //! - [ook]: a capture's level/duration pairs as rtl_433 pulse data (`.ook` text).
 //! - [rtl433]: runs rtl_433 on pulse data and reads the messages it decodes.
 //! - [mapping]: rtl_433's device models sorted into classes, and which classes may be hidden.
+//! - [rules]: when rtl_433's messages for a capture count, so that the capture may be hidden.
 
 #[allow(dead_code)] // its caller, the classifier job, is not wired in yet
 pub mod mapping;
 pub mod ook;
 #[allow(dead_code)] // its caller, the classifier job, is not wired in yet
 pub mod rtl433;
+#[allow(dead_code)] // its caller, the classifier job, is not wired in yet
+pub mod rules;
