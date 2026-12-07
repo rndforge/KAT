@@ -400,12 +400,14 @@ impl Capture {
     }
 
     /// What KAT made of the capture, the list's Status column: "Own TX" for one of KAT's own
-    /// transmissions heard by another of its radios, else whether it was decoded and whether KAT
-    /// can encode its protocol.
+    /// transmissions heard by another of its radios, "Sensor" or "Sensor?" for an unknown signal
+    /// rtl_433 found to be a sensor or decoded only sensors from, else whether it was decoded and
+    /// whether KAT can encode its protocol.
     pub fn status_label(&self) -> &'static str {
         match self.status {
             _ if self.own_tx.is_some() => "Own TX",
             _ if self.hidden_by_rtl433().is_some() => "Sensor",
+            _ if self.unconfirmed_sensor() => "Sensor?",
             CaptureStatus::EncoderCapable => "Encode",
             CaptureStatus::Decoded => "Decoded",
             CaptureStatus::Unknown => "Unknown",
@@ -419,6 +421,17 @@ impl Capture {
             return None;
         }
         self.rtl433.as_ref()?.hidden
+    }
+
+    /// Whether rtl_433 decoded only sensors from this unknown capture ([rules::only_sensors]) but
+    /// no rule confirmed one, so the list keeps it: a sensor's first sightings, and a keyfob a
+    /// decoder took for a sensor. False for KAT's own transmission.
+    ///
+    /// [rules::only_sensors]: crate::classify::rules::only_sensors
+    pub fn unconfirmed_sensor(&self) -> bool {
+        let unknown = self.status == CaptureStatus::Unknown && self.own_tx.is_none();
+        let only_sensors = |o: &Rtl433Outcome| o.hidden.is_none() && crate::classify::rules::only_sensors(&o.messages);
+        unknown && self.rtl433.as_ref().is_some_and(only_sensors)
     }
 
     /// Whether `other` holds the same received burst from the other demodulator path: the AM and
@@ -740,5 +753,37 @@ mod tests {
         // A decrypted frame has no older-code reading.
         (c.data, c.serial) = (0xC1AA_18C8_F715_6A8A, Some(0x123456));
         assert_eq!(c.psa_older_code(), None);
+    }
+
+    /// An unknown signal rtl_433 decoded only sensors from is "Sensor?" until a rule confirms it
+    /// ("Sensor"). Not: nothing decoded, a remote or a model not in the table among the messages,
+    /// a decoded capture, KAT's own transmission.
+    #[test]
+    fn a_sensor_no_rule_confirmed_is_marked_as_one() {
+        use crate::classify::rules::Verdict;
+        let message = |model: &str| {
+            let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else { unreachable!("a JSON object") };
+            crate::classify::rtl433::Message { protocol: 1, model: model.to_string(), fields }
+        };
+        let outcome = |models: &[&str], hidden| Some(Rtl433Outcome { messages: models.iter().map(|m| message(m)).collect(), hidden });
+        let mark = |c: &Capture| (c.unconfirmed_sensor(), c.status_label());
+        let mut c = Capture::from_pairs(0, 433_920_000, Vec::new());
+        assert_eq!(mark(&c), (false, "Unknown"), "rtl_433 did not run");
+        c.rtl433 = outcome(&[], None);
+        assert_eq!(mark(&c), (false, "Unknown"), "nothing decoded");
+        c.rtl433 = outcome(&["Nexus-TH"], None);
+        assert_eq!(mark(&c), (true, "Sensor?"));
+        c.rtl433 = outcome(&["Nexus-TH", "Generic-Remote"], None);
+        assert_eq!(mark(&c), (false, "Unknown"), "a remote");
+        c.rtl433 = outcome(&["Nexus-TH", "Not-In-The-Table"], None);
+        assert_eq!(mark(&c), (false, "Unknown"), "a model not in the table");
+        c.rtl433 = outcome(&["Nexus-TH"], Some(Verdict::KnownDevice(0)));
+        assert_eq!(mark(&c), (false, "Sensor"), "confirmed");
+        c.rtl433 = outcome(&["Nexus-TH"], None);
+        c.own_tx = Some("HackRF".to_string());
+        assert_eq!(mark(&c), (false, "Own TX"));
+        c.own_tx = None;
+        c.status = CaptureStatus::Decoded;
+        assert_eq!(mark(&c), (false, "Decoded"));
     }
 }

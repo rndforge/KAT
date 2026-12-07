@@ -194,11 +194,14 @@ fn choose_columns(width: u16, content: &[(Col, u16)]) -> (Vec<(Col, u16)>, u16) 
 }
 
 /// One capture's table row: the text of each column (in [Col::ALL] order), whether it matches a
-/// saved .fob, and whether it has a known vulnerability.
+/// saved .fob, whether it has a known vulnerability, and whether it is a sensor's, which the list
+/// dims: listed with `:rtl433 show` ([Capture::hidden_by_rtl433]), or not confirmed
+/// ([Capture::unconfirmed_sensor]).
 struct RowText {
     cells: [String; 12],
     saved: bool,
     vuln: bool,
+    sensor: bool,
 }
 
 fn row_text(capture: &Capture, saved: bool) -> RowText {
@@ -208,13 +211,16 @@ fn row_text(capture: &Capture, saved: bool) -> RowText {
         Col::Id => format!("{:02}{}", capture.id, if saved { "★" } else { "" }),
         _ => col.column().text(capture),
     });
-    RowText { cells, saved, vuln: capture.vuln_found() }
+    let sensor = capture.hidden_by_rtl433().is_some() || capture.unconfirmed_sensor();
+    RowText { cells, saved, vuln: capture.vuln_found(), sensor }
 }
 
-/// A table cell: its text cut to the column with "…", in the column's colour.
+/// A table cell: its text cut to the column with "…", in the column's colour; a sensor's row is
+/// dimmed.
 fn table_cell(col: Col, row: &RowText, capture: &Capture, width: u16) -> Cell<'static> {
     let content = &row.cells[Col::ALL.iter().position(|&c| c == col).unwrap_or(0)];
     let style = match col {
+        _ if row.sensor => Style::default().fg(Color::DarkGray),
         Col::Mod => match capture.modulation() {
             ModulationType::Pwm => Style::default().fg(Color::Magenta),
             ModulationType::Manchester => Style::default().fg(Color::Cyan),
@@ -1036,6 +1042,30 @@ mod tests {
             fields_text(&rtl433_fields(&outcome(vec![nexus], None))),
             "rtl_433: Nexus-TH id 185 ch 1 | Sensor: not confirmed (once, not repeated)"
         );
+    }
+
+    /// A sensor's row is dimmed, confirmed (listed with `:rtl433 show`) or not; the row of an
+    /// unknown signal rtl_433 decoded a remote from is not.
+    #[test]
+    fn a_sensor_row_is_dimmed() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let serde_json::Value::Object(fields) = serde_json::json!({"id": 185}) else { unreachable!("a JSON object") };
+        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone() };
+        // The colour the Time column's text is drawn in.
+        let colour = |capture: &Capture| {
+            let cell = table_cell(Col::Time, &row_text(capture, false), capture, 12);
+            let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
+            let table = Table::new([Row::new([cell])], [Constraint::Length(12)]);
+            terminal.draw(|frame| frame.render_widget(table, frame.area())).unwrap();
+            terminal.backend().buffer()[(0, 0)].fg
+        };
+        let mut c = Capture::from_pairs(0, 433_920_000, Vec::new());
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Generic-Remote")], hidden: None });
+        assert_eq!(colour(&c), Color::Reset, "a remote");
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Nexus-TH")], hidden: None });
+        assert_eq!(colour(&c), Color::DarkGray, "not confirmed");
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Nexus-TH")], hidden: Some(Verdict::KnownDevice(0)) });
+        assert_eq!(colour(&c), Color::DarkGray, "confirmed");
     }
 
     #[test]

@@ -640,6 +640,19 @@ mod tests {
         assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
     }
 
+    /// A sensor no rule confirmed stays in the list while the sensors are hidden. Its status,
+    /// "Sensor?", lets the filter find it, and leave it out with the others (`!sensor`).
+    #[test]
+    fn a_sensor_no_rule_confirmed_stays_in_the_list() {
+        let mut list = list();
+        let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else { unreachable!("a JSON object") };
+        let nexus = crate::classify::rtl433::Message { protocol: 1, model: "Nexus-TH".to_string(), fields };
+        list[3].rtl433 = Some(crate::capture::Rtl433Outcome { messages: vec![nexus], hidden: None });
+        assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&list, "status:sensor?", Sort::default(), true), vec![3]);
+        assert_eq!(visible(&list, "!sensor", Sort::default(), true), vec![0, 1, 2, 4, 5]);
+    }
+
     #[test]
     fn a_word_is_looked_for_in_what_tells_remotes_apart() {
         let list = list();

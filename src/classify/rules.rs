@@ -78,6 +78,12 @@ pub fn may_hide_copy(messages: &[Message]) -> bool {
     messages.iter().all(|m| filterable(&m.model))
 }
 
+/// Whether rtl_433 decoded something from a capture, and only models that may be hidden: a
+/// sensor, though maybe not confirmed by a rule ([judge]).
+pub fn only_sensors(messages: &[Message]) -> bool {
+    !messages.is_empty() && may_hide_copy(messages)
+}
+
 /// The first message of a filterable model that the capture holds twice or more, its
 /// [PER_REPEAT_FIELDS] left out of the comparison.
 pub fn repeated_message(messages: &[Message]) -> Option<usize> {
