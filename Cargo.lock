@@ -883,7 +883,7 @@ dependencies = [
 [[package]]
 name = "kat-core"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#0940158d88f02af28d83a7b2c151f1ebb6dcd521"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#fed448e8035e9c4cdee9c1d87dc118d27927943f"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -901,7 +901,7 @@ dependencies = [
 [[package]]
 name = "kat-radio"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#0940158d88f02af28d83a7b2c151f1ebb6dcd521"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#fed448e8035e9c4cdee9c1d87dc118d27927943f"
 dependencies = [
  "anyhow",
  "chrono",
@@ -950,7 +950,7 @@ checksum = "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"
 [[package]]
 name = "libhackrf"
 version = "0.1.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#0940158d88f02af28d83a7b2c151f1ebb6dcd521"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#fed448e8035e9c4cdee9c1d87dc118d27927943f"
 dependencies = [
  "num-complex",
 ]
@@ -1386,7 +1386,7 @@ dependencies = [
 [[package]]
 name = "rtl-sdr-rs"
 version = "0.3.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#0940158d88f02af28d83a7b2c151f1ebb6dcd521"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-filter#fed448e8035e9c4cdee9c1d87dc118d27927943f"
 dependencies = [
  "byteorder",
  "log",
