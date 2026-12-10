@@ -2213,33 +2213,33 @@
    "examples": [
     {
      "bits": 112,
-     "button": null,
+     "button": 31,
      "counter": null,
      "data": "8F9CB789A1AFB264",
      "extra": "FF9359AC9D77",
      "file": "kia-hyundai/more/2022_2026_kia_ev6_433_92mhz_fm476.sub",
      "name": "Kia Denso",
-     "serial": "9AC9D77"
+     "serial": "19AC9D77"
     },
     {
      "bits": 112,
-     "button": null,
+     "button": 31,
      "counter": null,
      "data": "8FA3484170819572",
      "extra": "FF9359AC9D77",
      "file": "kia-hyundai/more/2022_2026_kia_ev6_433_92mhz_fm476.sub",
      "name": "Kia Denso",
-     "serial": "9AC9D77"
+     "serial": "19AC9D77"
     },
     {
      "bits": 112,
-     "button": null,
+     "button": 31,
      "counter": null,
      "data": "8F8F5287759B52B6",
      "extra": "FF9357B74E67",
      "file": "kia-hyundai/more/random_late_model_kia_remote_433_92mhz_fm476.sub",
      "name": "Kia Denso",
-     "serial": "7B74E67"
+     "serial": "17B74E67"
     }
    ],
    "fields": {
@@ -2248,7 +2248,7 @@
      "how": "",
      "offset": 0,
      "values": 2,
-     "width": 28,
+     "width": 29,
      "word": "extra"
     }
    },
