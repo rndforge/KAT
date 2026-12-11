@@ -142,7 +142,7 @@ fn render_session_restore_prompt(frame: &mut Frame, app: &App) {
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            "n starts fresh; the old session is kept as session.json.bak",
+            "n starts fresh; the saved captures stay in session.db",
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -167,9 +167,9 @@ fn render_confirm_clear_prompt(frame: &mut Frame, app: &App) {
         Line::from(Span::styled(what, Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
     ];
     if files {
-        // What :clear removes from the disk: the session file and its backup.
+        // What :clear removes from the disk: session.db and the session.json files of older KATs.
         lines.push(Line::from(Span::styled(
-            "The saved session file (session.json) and its backup (session.json.bak) are deleted too.",
+            "The saved session (session.db) and the files of older sessions are deleted too.",
             dim,
         )));
     }
@@ -244,8 +244,8 @@ mod tests {
     fn prompt_rows_count_wrapped_lines() {
         assert_eq!(wrapped_rows(&Line::from(""), 56), 1);
         assert_eq!(wrapped_rows(&Line::from("(y/n)"), 56), 1);
-        // 89 characters in 56 columns: two rows.
-        let long = "The saved session file (session.json) and its backup (session.json.bak) are deleted too.";
+        // 79 characters in 56 columns: two rows.
+        let long = "The saved session (session.db) and the files of older sessions are deleted too.";
         assert_eq!(wrapped_rows(&Line::from(long), 56), 2);
         assert_eq!(wrapped_rows(&Line::from("aaaa bbbb"), 4), 2);
         assert_eq!(wrapped_rows(&Line::from("abcdefghij"), 4), 3, "a word wider than the box");
