@@ -720,8 +720,8 @@ impl App {
         Ok(())
     }
 
-    /// `:delete all`: ask first (it wiped everything at once, and the autosave then deleted
-    /// session.json).
+    /// `:delete all`: ask first (it wiped everything at once, and the autosave then deleted the
+    /// saved session).
     pub(super) fn request_delete_all(&mut self) {
         if self.captures.is_empty() {
             self.status_message = Some("No captures to delete".to_string());

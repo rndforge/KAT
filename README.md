@@ -273,7 +273,7 @@ Press `:` and type a command (`:help` lists them); the command word works in any
 | `:sort [column] [desc]` | Sort the list by a column (`:sort serial`, `:sort cnt desc`); `:sort` alone is the order of arrival |
 | `:rtl433` / `:rtl433 show\|hide` | How many unknown captures rtl_433 found to be sensors, and how it runs; `show` lists them (marked `Sensor`), `hide` hides them again ([`[rtl433]`](#configuration)) |
 | `:delete <ID>` / `:delete all` | Delete captures (`:delete all` asks first); `u` in the list brings back the last deleted. `:del` is short for it |
-| `:clear` | Clear all captures and delete the saved session and its backup (`session.json`, `session.json.bak`); asks first, cannot be undone |
+| `:clear` | Clear all captures and delete the saved session (`session.db`, and the `session.json` files of older KATs); asks first, cannot be undone |
 | `:help` or `:?` | Keys and commands (also `?` or `F1`) |
 | `:update` | Install the newest KAT from GitHub: this platform's download, checked against its SHA-256, replaces the binary, and the new version starts with the next start of KAT. At start KAT asks GitHub whether a newer one is out and the status bar says so; `update_check = false` in config.ini stops that ([docs/install.md](docs/install.md#update)) |
 | `:license` / `:credits` | Show the license or the credits |
@@ -343,7 +343,7 @@ On first start KAT creates its folder and a commented `config.ini`:
 ```
 ~/.config/KAT/
 ├── config.ini            # Settings (written with comments on first start)
-├── session.json          # Autosaved captures (owner-only; see docs/session.md)
+├── session.db            # Autosaved captures, SQLite (owner-only; see docs/session.md)
 ├── keeloq_mfcodes_user   # Your KeeLoq manufacturer keys, Flipper format; recovered keys are added here
 ├── hitag2_keys.txt       # HiTag2 keys per remote (Flipper-ARF / doctor-firmware format); recovered keys are added here
 ├── exports/              # .fob and .sub exports
@@ -392,6 +392,7 @@ include_raw_pairs = true
 
 [session]
 session_autosave = true
+session_keep = 10000
 
 [rtl433]
 enabled = false
@@ -413,7 +414,7 @@ Comments are whole lines starting with `;` or `#`; a value keeps those character
 - **tx_radio** — the radio that transmits: `auto` (the first HackRF, else a Flipper), `hackrf` or `flipper`, followed by a serial number (or its last digits, as `:radios` shows them) when there are two of a kind: `tx_radio = hackrf 2e5a1f3d`. Also `:txradio` while KAT runs.
 - **[radio.&lt;kind&gt;] / [radio.&lt;kind&gt;.&lt;serial&gt;]** — how radios start: `frequency`, `lna_gain`, `vga_gain` and `amp` (a HackRF has them all; an RTL-SDR the frequency and `vga_gain`, its one gain; a Flipper Zero the frequency) for every radio of a kind (`hackrf`, `rtlsdr`, `flipper`), or for one radio by its serial number or the serial's last digits (a Flipper also by its port). A radio's own section wins over its kind's, and both over the general defaults. Cheap RTL-SDRs often share the serial `00000001`; give each its own with `rtl_eeprom -s` to tell them apart.
 - **flipper_port / flipper_preset** — a Flipper Zero's console port when KAT does not find it by its USB name, and the receive preset of doctor-firmware's `rx_raw` (`F4` for Ford and Jaguar Land Rover keys, `FM476`, `FM238`, `AM650`, …; the settings bar's Preset tab and `:flipper preset` change it while KAT runs; other firmwares receive with their own AM preset only). See [docs/flipper_radio.md](docs/flipper_radio.md).
-- **session_autosave** — autosave captures to `session.json` (default on); **max_captures** also caps the saved session.
+- **session_autosave** — autosave captures to `session.db` (default on); **session_keep** — how many captures it keeps, the newest (default 10000, 0 = no limit); **max_captures** — how many of them the start offers to restore (default 100, 0 = all).
 - **[rtl433]** — `enabled = true` runs [rtl_433](https://github.com/merbanan/rtl_433) (25.12 or newer; a separate program, not part of KAT) on every unknown capture in the background, on its pulses (`-r ook:-`, so only rtl_433's OOK decoders run: FSK sensors stay unknown). `program` is its name in `PATH` (default `rtl_433`) or its path. At startup KAT checks its version and that it decodes a known sensor; if it does not, the status line says why and no capture is checked (sensors found in an earlier run stay hidden; with `enabled = false` nothing is hidden). A capture is a sensor, hidden from the list (`:rtl433 show` lists the sensors, `:rtl433 hide` hides them again while KAT runs), when every message rtl_433 decoded from it is of a weather sensor, tyre pressure sensor or meter and one of them is in the capture twice, or its device (model, id, channel) was in two earlier captures in the last 10 minutes, 20 s or more apart; the other demodulator path's capture of the same burst is hidden with it. What rtl_433 decodes as a remote, keyfob, switch, doorbell or alarm system device (whose keyfobs some decoders report under the contacts' model), or as a model KAT's table does not know, is never hidden, nor is KAT's own transmission. Listed, a sensor has the status `Sensor` and a dimmed row. A capture rtl_433 decoded only sensors from that no rule confirms (a sensor's first sightings, or a keyfob a decoder took for a sensor) stays in the list, dimmed, with the status `Sensor?`. The filter `status:sensor` shows both, `!sensor` leaves both out, `status:sensor?` shows the unconfirmed ones. A model rtl_433 decoded that the table does not know is reported once in the status line. The detail panel shows what rtl_433 decoded and why the capture is a sensor or not; the result is kept in `session.json`. A decoder without a checksum that labels a fixed-code remote with the same id every time would have that remote hidden from its third press on: `:rtl433 show` lists everything again, nothing is deleted.
 
 ## Supported protocols
@@ -659,7 +660,7 @@ src/
 ├── analysis/timing.rs   # Pulse clusters, TE, line-coding guess; ProtoPirate's Timing Tuner comparison
 ├── analysis/signal.rs   # The Analyze report (signal/: rows, trial decode of the bits, tables, layout)
 ├── analysis/compare.rs  # Compare: what each bit of a remote's frames does from press to press
-├── session.rs           # session.json format and atomic writer
+├── session.rs           # session.db (SQLite): rows, background writer, import of session.json
 ├── saved_fobs.rs        # Index of saved .fob files for matching
 ├── capture.rs           # Capture data (data_extra for protocol encode state), encoding/RF modulation
 ├── storage.rs           # Config (INI), export dir, resolve_config_dir, Storage

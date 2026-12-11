@@ -20,6 +20,18 @@ All notable changes to KAT are documented here.
   `:rtl433 hide` hides them again; the detail panel says what rtl_433 decoded and why the
   capture is or is not a sensor. Nothing is deleted, and the result is kept in the session.
 
+### Changed
+
+- **The session is saved in `session.db`, a SQLite database, and keeps far more captures.** An
+  autosave writes only the captures that are new or changed, instead of rewriting `session.json`
+  whole (about 5 MB per new capture with 100 captures), and a capture takes about 3 KB instead of
+  47. The database keeps the newest `session_keep` captures (new key in `[session]`, default 10000,
+  0 = no limit); `max_captures` now says how many of them the start offers to restore (default 100,
+  as before). Declining the restore leaves the captures in the database instead of moving them to
+  `session.json.bak`. An existing `session.json` is moved into the database at the first start and
+  kept as `session.json.migrated`; `:clear` deletes both. New dependency: `rusqlite` (SQLite is
+  compiled into KAT). ([docs/session.md](docs/session.md))
+
 ## [1.60.1] - 2026-12-17
 
 Jaguar Land Rover: KAT now labels 2016-and-newer keyless fobs' buttons correctly, and keeps a fob's
