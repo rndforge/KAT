@@ -30,7 +30,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
@@ -47,6 +47,8 @@ use crate::capture::Capture;
 pub const SESSION_DB_VERSION: u32 = 1;
 /// How long a write waits for another KAT's transaction on the same database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two tries of the switch to WAL ([`set_wal`]).
+const WAL_RETRY: Duration = Duration::from_millis(10);
 
 const KAT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -142,6 +144,31 @@ fn open_error(e: rusqlite::Error) -> OpenError {
     match e.sqlite_error_code() {
         Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => OpenError::NotASession(e.to_string()),
         _ => OpenError::Failed(e.to_string()),
+    }
+}
+
+/// Switch the database to WAL; returns the journal mode it is in. Two KATs opening a new database
+/// at once can each hold a read lock while waiting for the other's to go: SQLite then answers
+/// "locked" at once instead of waiting (the busy timeout does not apply), so the switch is tried
+/// again until [`BUSY_TIMEOUT`].
+fn set_wal(conn: &Connection) -> Result<String, OpenError> {
+    let start = Instant::now();
+    loop {
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0)) {
+            Ok(mode) => return Ok(mode),
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && start.elapsed() < BUSY_TIMEOUT => {
+                std::thread::sleep(WAL_RETRY);
+            }
+            Err(e) => return Err(open_error_in("journal mode")(e)),
+        }
+    }
+}
+
+/// [`open_error`], saying which step of opening failed (for kat.log and the status bar).
+fn open_error_in(step: &'static str) -> impl Fn(rusqlite::Error) -> OpenError {
+    move |e| match open_error(e) {
+        OpenError::Failed(why) => OpenError::Failed(format!("{step}: {why}")),
+        other => other,
     }
 }
 
@@ -273,19 +300,20 @@ impl SessionDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(open_error)?;
+        // Before the first read: another KAT creating the database holds a lock for a moment.
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(open_error)?;
         // Reading the header is what tells a file that is not a database apart.
-        let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(open_error)?;
+        let version: u32 =
+            conn.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(open_error_in("schema version"))?;
         if version > SESSION_DB_VERSION {
             return Err(OpenError::Newer(version));
         }
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(open_error)?;
-        let journal: String =
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0)).map_err(open_error)?;
+        let journal = set_wal(&conn)?;
         if !journal.eq_ignore_ascii_case("wal") {
             // Some filesystems (network shares) refuse WAL; the rollback journal is as safe, only slower.
             tracing::warn!("session.db: journal mode {journal}, not WAL");
         }
-        conn.pragma_update(None, "synchronous", "FULL").map_err(open_error)?;
+        conn.pragma_update(None, "synchronous", "FULL").map_err(open_error_in("synchronous"))?;
         Self::create_schema(&mut conn)?;
         Ok(Some(Self { conn }))
     }
@@ -298,6 +326,7 @@ impl SessionDb {
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(open_error)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(open_error)?;
         let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(open_error)?;
         if version > SESSION_DB_VERSION {
             return Err(OpenError::Newer(version));
@@ -311,7 +340,6 @@ impl SessionDb {
             }
             return Err(OpenError::NotASession("a SQLite database, but not KAT's".to_string()));
         }
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(open_error)?;
         let db = Self { conn };
         let format = db.meta_text("format").map_err(open_error)?;
         if format.as_deref() != Some(SESSION_FORMAT) {
@@ -323,7 +351,9 @@ impl SessionDb {
     /// Create the tables of an empty database; check that a non-empty one is KAT's. In one
     /// immediate transaction, so two KATs starting together do not both create them.
     fn create_schema(conn: &mut Connection) -> Result<(), OpenError> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(open_error)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(open_error_in("schema transaction"))?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(open_error)?;
         if version == 0 {
             let tables: i64 = tx
@@ -974,7 +1004,8 @@ mod tests {
         b.save(&list, 4);
         a.finish(None);
         b.finish(None);
-        assert!(a.poll_errors().is_empty() && b.poll_errors().is_empty());
+        let errors = [a.poll_errors(), b.poll_errors()].concat();
+        assert!(errors.is_empty(), "{errors:?}");
         let loaded = load(&paths, 0);
         assert_eq!(loaded.total, 6);
         // The same ids twice: made unique when they are loaded.
