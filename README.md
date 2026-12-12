@@ -272,7 +272,7 @@ Press `:` and type a command (`:help` lists them); the command word works in any
 | `:filter [words]` | Show only the captures that fit the words ([Filter and sort](#filter-and-sort)); `:filter` alone shows all again |
 | `:sort [column] [desc]` | Sort the list by a column (`:sort serial`, `:sort cnt desc`); `:sort` alone is the order of arrival |
 | `:rtl433` / `:rtl433 show\|hide` | How many unknown captures rtl_433 found to be sensors, and how it runs; `show` lists them (dimmed, protocol `rtl_433`), `hide` hides them again ([`[rtl433]`](#configuration)) |
-| `:delete <ID>` / `:delete all` | Delete captures (`:delete all` asks first); `u` in the list brings back the last deleted. `:del` is short for it |
+| `:delete <ID>` / `:delete all` | Delete captures (`:delete all` asks first, and with session.db also deletes the saved captures not in the list); `u` in the list brings back the last deleted. `:del` is short for it |
 | `:clear` | Clear all captures and delete the saved session (`session.json`, `session.db` and their backups); asks first, cannot be undone |
 | `:help` or `:?` | Keys and commands (also `?` or `F1`) |
 | `:update` | Install the newest KAT from GitHub: this platform's download, checked against its SHA-256, replaces the binary, and the new version starts with the next start of KAT. At start KAT asks GitHub whether a newer one is out and the status bar says so; `update_check = false` in config.ini stops that ([docs/install.md](docs/install.md#update)) |

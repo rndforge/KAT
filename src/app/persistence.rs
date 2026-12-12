@@ -13,6 +13,8 @@
 //!   the captures that are new or changed); dropping the app (quit, error exit, panic unwind) saves
 //!   once more and waits for the writer.
 //! - `:clear` (with a y/n confirmation) empties the list and deletes the saved session files.
+//! - `:delete all` (app/input.rs) also deletes session.db's captures that are not in the list (not
+//!   offered at the start, or declined): [`SessionState::unlisted_before`].
 //!
 //! This module also hosts the per-tick hook and the key handling of the modes added in v1.5
 //! (session restore prompt, `:clear` confirmation, Analyze overlay).
@@ -43,6 +45,11 @@ pub struct SessionState {
     pending_restore: Option<LoadedSession>,
     /// The "the saved session keeps the newest N" notice was shown (reset below the limit).
     over_limit_noted: bool,
+    /// session.db's rows before this key are not in the list: the start did not offer them (older
+    /// than the newest `max_captures`), or they were declined. `:delete all` deletes them too.
+    unlisted_before: Option<i64>,
+    /// How many captures those rows held when `:delete all` asked.
+    unlisted_count: usize,
 }
 
 /// Where and how much the session is saved (config `max_captures`, `[session]`).
@@ -229,6 +236,8 @@ impl App {
         if self.stores_in_database(&s) {
             // rtl_433 one_per_device: the devices of the captures left in session.db have theirs.
             self.rtl433.remember_stored(&s.unrestored_rtl433);
+            // The rows older than the oldest one offered stay in session.db, outside the list.
+            self.session.unlisted_before = rows.first().map(|r| r.key);
         }
         let added = session::restore_into(&mut self.captures, &mut self.next_capture_id, s);
         // rtl_433 one_per_device: restored captures stay; captures that came in while the prompt
@@ -280,6 +289,8 @@ impl App {
             let offered = s.captures.iter().filter_map(|c| c.rtl433.as_ref()).flat_map(|o| &o.messages);
             self.rtl433.remember_stored(s.unrestored_rtl433.iter().chain(offered));
             self.rtl433.recheck(&mut self.captures);
+            // Every row up to the newest one offered stays in session.db, outside the list.
+            self.session.unlisted_before = s.rows.last().map(|r| r.key.saturating_add(1));
         }
         let paths = self.session.paths.as_ref()?;
         match session::decline(paths, session_settings(&self.storage.config).store, s.origin) {
@@ -330,6 +341,45 @@ impl App {
         }
     }
 
+    /// `:delete all`'s question: how many captures session.db holds outside the list, counted now
+    /// (`session_keep` may have deleted some since the start). 0 with session.json.
+    pub(super) fn count_unlisted(&mut self) -> usize {
+        self.session.unlisted_count = 0;
+        let (Some(before), Some(paths)) = (self.session.unlisted_before, &self.session.paths) else {
+            return 0;
+        };
+        match session::db::count_before(paths, before) {
+            Ok(n) => self.session.unlisted_count = n,
+            Err(e) => {
+                let e = format!("Could not count the captures of session.db not in the list ({e}); :delete all leaves them");
+                tracing::warn!("{e}");
+                self.last_error = Some(e);
+            }
+        }
+        self.session.unlisted_count
+    }
+
+    /// The captures of session.db outside the list that `:delete all` asked about (prompt text).
+    pub fn unlisted_count(&self) -> usize {
+        self.session.unlisted_count
+    }
+
+    /// y at `:delete all`: delete the captures of session.db outside the list (they cannot be
+    /// brought back); how many there were.
+    pub(super) fn delete_unlisted(&mut self) -> usize {
+        let count = std::mem::take(&mut self.session.unlisted_count);
+        if count == 0 {
+            return 0;
+        }
+        let (Some(before), Some(writer)) = (self.session.unlisted_before.take(), &mut self.session.writer) else {
+            return 0;
+        };
+        writer.delete_before(before);
+        // rtl_433 one_per_device: their devices have no capture in session.db any more.
+        self.rtl433.forget_stored();
+        count
+    }
+
     /// Save once more and wait for the writer (on drop). A pending restore prompt leaves the file
     /// untouched.
     fn flush_session_on_exit(&mut self) {
@@ -357,6 +407,8 @@ impl App {
         self.selected_capture = None;
         self.saved_fobs.forget_captures();
         self.rtl433.forget_stored();
+        self.session.unlisted_before = None;
+        self.session.unlisted_count = 0;
         self.close_analyze_view();
         self.close_compare_view();
         match (&mut self.session.writer, &self.session.paths) {

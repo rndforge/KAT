@@ -41,8 +41,9 @@ All notable changes to KAT are documented here.
   restores the newest `max_captures` of them without asking (declining only hid them; see
   `session_restore`). Switching keeps the captures: with `session_db = true` a `session.json` is moved
   into the database at the start (and kept as `session.json.migrated`), with `false` and no
-  `session.json` the start offers the database's captures once. `:clear` deletes the files of both.
-  New dependency: `rusqlite` (SQLite is compiled into KAT). ([docs/session.md](docs/session.md))
+  `session.json` the start offers the database's captures once. `:delete all` also deletes the
+  captures of the database that are not in the list (its question says how many; `u` brings back
+  only the list's), and `:clear` deletes the files of both. New dependency: `rusqlite` (SQLite is compiled into KAT). ([docs/session.md](docs/session.md))
 - **`[session] session_restore = ask | auto | never` says what the start does with the saved
   session**: ask (the restore prompt), restore without asking, or start empty (as `n` at the
   prompt). Not set, KAT asks with `session.json`, as before, and restores without asking with
