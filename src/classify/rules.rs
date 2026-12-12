@@ -134,7 +134,11 @@ pub fn identity(message: &Message) -> Option<Device> {
     let id = message.fields.get("id")?;
     let real = match id {
         Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
-        Value::String(s) => s.chars().any(|c| c.is_ascii_alphanumeric() && c != '0'),
+        // "0x0000" is 0 too: the hex prefix's x is no digit.
+        Value::String(s) => {
+            let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            digits.chars().any(|c| c.is_ascii_alphanumeric() && c != '0')
+        }
         _ => false,
     };
     let text = |key: &str| message.fields.get(key).map(Value::to_string);
@@ -212,6 +216,20 @@ mod tests {
 
     fn t(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_765_000_000 + seconds, 0).expect("a valid time")
+    }
+
+    /// A real id is a number other than 0, or a text with a digit other than 0; "0x0000" is 0.
+    #[test]
+    fn an_id_of_zero_names_no_device() {
+        let with_id = |id: Value| message("Generic-Remote", json!({"id": id}));
+        for zero in [json!(0), json!("0"), json!("0x0000"), json!("0X00"), json!("")] {
+            assert_eq!(identity(&with_id(zero.clone())), None, "{zero}");
+        }
+        for real in [json!(185), json!("0x1a00"), json!("a1b2")] {
+            assert!(identity(&with_id(real.clone())).is_some(), "{real}");
+        }
+        assert_eq!(identity(&message("Generic-Remote", json!({"cmd": 8}))), None, "no id");
+        assert_eq!(device(&with_id(json!(185))), None, "a remote counts for one_per_device, not the rules");
     }
 
     #[test]

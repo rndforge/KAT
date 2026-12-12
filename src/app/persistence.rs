@@ -51,6 +51,7 @@ fn session_settings(config: &Config) -> SessionSettings {
         store: if config.session_db { Store::Sqlite } else { Store::Json },
         max_captures: config.max_captures,
         keep: config.session_keep,
+        rtl433_devices: config.rtl433_enabled && config.rtl433_one_per_device,
     }
 }
 
@@ -230,6 +231,10 @@ impl App {
             self.rtl433.remember_stored(&s.unrestored_rtl433);
         }
         let added = session::restore_into(&mut self.captures, &mut self.next_capture_id, s);
+        // rtl_433 one_per_device: restored captures stay; captures that came in while the prompt
+        // waited are checked against them.
+        self.rtl433.restored(self.captures[self.captures.len() - added..].iter().map(|c| c.id));
+        self.rtl433.recheck(&mut self.captures);
         // Their rows in session.db: later changes update them, and a capture deleted from the
         // list deletes its row.
         if let Some(writer) = &mut self.session.writer {
@@ -274,6 +279,7 @@ impl App {
             // rtl_433 one_per_device: the declined captures stay in session.db, with the others.
             let offered = s.captures.iter().filter_map(|c| c.rtl433.as_ref()).flat_map(|o| &o.messages);
             self.rtl433.remember_stored(s.unrestored_rtl433.iter().chain(offered));
+            self.rtl433.recheck(&mut self.captures);
         }
         let paths = self.session.paths.as_ref()?;
         match session::decline(paths, session_settings(&self.storage.config).store, s.origin) {
@@ -315,7 +321,7 @@ impl App {
         self.session.over_limit_noted = over_limit;
         // rtl_433 one_per_device: a capture waiting for rtl_433's answer is saved once it is known
         // not to be a device's later capture.
-        let held: HashSet<u32> = self.captures.iter().filter(|c| self.rtl433.holds_back(c)).map(|c| c.id).collect();
+        let held = self.rtl433.held(&self.captures);
         let fingerprint = session::fingerprint_holding(&self.captures, self.next_capture_id, &held);
         let now = Instant::now();
         if self.session.autosave.due(fingerprint, now) {

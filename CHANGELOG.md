@@ -23,7 +23,7 @@ All notable changes to KAT are documented here.
   Nothing is deleted, and the result is kept in the session. With `[rtl433] one_per_device = true`
   the list and the saved session keep one capture per device rtl_433 decodes, the first: a later
   capture of a device is dropped and never written to `session.json` or `session.db` (a message
-  without an id names no device, so its capture is kept).
+  without an id names no device, so its capture is kept; restored captures always stay).
 - **The session can be saved in `session.db`, a SQLite database that keeps far more captures**
   (`[session] session_db = true`; the default is still `session.json`). An autosave writes only
   the captures that are new or changed, instead of rewriting `session.json` whole (about 5 MB per
