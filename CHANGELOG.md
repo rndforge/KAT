@@ -13,12 +13,14 @@ All notable changes to KAT are documented here.
   only when rtl_433 decodes the same message from it twice, or a device it decoded from two
   earlier captures in the last 10 minutes; the AM/FM copy of such a burst is hidden with it.
   What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT does not
-  know, is never hidden. A capture rtl_433 decodes only sensors from that no rule confirms yet
-  (a sensor's first sightings, or a keyfob a decoder takes for a sensor) stays in the list,
-  dimmed and marked `Sensor?`.
-  `:rtl433` tells how many were found, `:rtl433 show` lists them (dimmed, marked `Sensor`) and
-  `:rtl433 hide` hides them again; the detail panel says what rtl_433 decoded and why the
-  capture is or is not a sensor. Nothing is deleted, and the result is kept in the session.
+  know, is never hidden. KAT decodes first: an unknown signal rtl_433 decodes something from is
+  listed with the protocol `rtl_433` (its status stays `Unknown`), and the detail panel says what
+  rtl_433 decoded, what kind of device that is and why the capture is or is not a sensor; a signal
+  rtl_433 decodes nothing from stays a plain `Unknown`. A capture rtl_433 decodes only sensors from
+  that no rule confirms yet (a sensor's first sightings, or a keyfob a decoder takes for a sensor)
+  stays in the list, dimmed. `:rtl433` tells how many were found, `:rtl433 show` lists them
+  (dimmed) and `:rtl433 hide` hides them again; `proto:rtl_433` filters for rtl_433's signals.
+  Nothing is deleted, and the result is kept in the session.
 - **The session can be saved in `session.db`, a SQLite database that keeps far more captures**
   (`[session] session_db = true`; the default is still `session.json`). An autosave writes only
   the captures that are new or changed, instead of rewriting `session.json` whole (about 5 MB per

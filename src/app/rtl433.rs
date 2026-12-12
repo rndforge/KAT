@@ -284,7 +284,7 @@ impl App {
             None => self.status_message = Some(self.rtl433.status(&self.captures, self.list_view.hide_sensors)),
             Some("show") => {
                 self.list_view.hide_sensors = false;
-                self.status_message = Some("Sensors are listed, marked Sensor (:rtl433 hide hides them)".to_string());
+                self.status_message = Some("Sensors are listed, dimmed (:rtl433 hide hides them)".to_string());
             }
             Some("hide") => {
                 self.list_view.hide_sensors = true;
