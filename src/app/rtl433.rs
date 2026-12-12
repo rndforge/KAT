@@ -9,6 +9,10 @@
 //! to the job as seen, for the Known device rule. A capture rtl_433 could not be run on stays
 //! unclassified until the next start. KAT's own transmissions are not handed: a replayed sensor is
 //! not a sighting. The other demodulator path's copy of a hidden burst is hidden with it ([copies]).
+//!
+//! With `one_per_device` the list and the saved session keep one capture per device rtl_433
+//! decodes, the first: later ones are dropped from the list ([OnePerDevice]), and a capture is not
+//! saved while it waits for rtl_433's answer ([Rtl433State::holds_back]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,7 +26,8 @@ use crate::classify::job::{Classifier, Event};
 use crate::classify::mapping::{class_of, TABLE_VERSION};
 use crate::classify::ook::to_ook;
 use crate::classify::rtl433::Version;
-use crate::classify::rules::{may_hide_copy, Verdict};
+use crate::classify::rtl433::Message;
+use crate::classify::rules::{identity, may_hide_copy, Device, Verdict};
 use crate::plural;
 
 /// What rtl_433's side has to tell the user.
@@ -57,6 +62,82 @@ pub struct Rtl433State {
     /// Per receive session ([crate::capture::OnAir::session]): when its sample clock started
     /// ([on_air_time]).
     epochs: HashMap<u64, DateTime<Utc>>,
+    /// `one_per_device`.
+    one: OnePerDevice,
+    /// Captures [OnePerDevice] dropped, for the app to take out of the list.
+    dropping: Vec<u32>,
+}
+
+/// `[rtl433] one_per_device`: one capture per device rtl_433 decodes (a message with a real id,
+/// [identity]), the first one; a later capture of a device is dropped ([OnePerDevice::duplicates]).
+/// A message without a real id names no device: a capture holding one is kept, so keyfobs a
+/// decoder labels (without an id, or id 0, in the corpus described in src/classify/rules.rs)
+/// do not shrink to one.
+#[derive(Default)]
+struct OnePerDevice {
+    on: bool,
+    /// Devices whose capture is in session.db but not in the list (not restored). Captures
+    /// `session_keep` deletes later stay in here until the next start.
+    stored: HashSet<Device>,
+    /// Bursts whose capture was dropped ([burst]): the other demodulator path's capture of one
+    /// goes with it.
+    dropped_bursts: HashSet<(u64, u64)>,
+    /// Captures dropped this run.
+    dropped: usize,
+}
+
+/// The burst a received capture came from: its receive session and its start on the air.
+fn burst(c: &Capture) -> Option<(u64, u64)> {
+    c.on_air.map(|o| (o.session, o.start_us))
+}
+
+impl OnePerDevice {
+    /// Whether `device` has its capture: one of the list other than `except` that rtl_433 found
+    /// it in (not one of `gone`), or one in session.db.
+    fn has_capture(&self, captures: &[Capture], device: &Device, except: u32, gone: &HashSet<u32>) -> bool {
+        let holds = |c: &Capture| {
+            c.id != except
+                && !gone.contains(&c.id)
+                && c.rtl433_found().is_some_and(|o| o.messages.iter().any(|m| identity(m).as_ref() == Some(device)))
+        };
+        self.stored.contains(device) || captures.iter().any(holds)
+    }
+
+    /// Whether every message rtl_433 decoded from `c` is of a device that has its capture
+    /// ([Self::has_capture]); true when it decoded nothing.
+    fn adds_no_device(&self, captures: &[Capture], c: &Capture, gone: &HashSet<u32>) -> bool {
+        let Some(outcome) = &c.rtl433 else {
+            return false;
+        };
+        outcome.messages.iter().all(|m| identity(m).is_some_and(|d| self.has_capture(captures, &d, c.id, gone)))
+    }
+
+    /// The captures to drop now that `captures[at]` has its outcome (`gone`: those dropped
+    /// already): `at`, an unknown capture, when it adds no device ([Self::adds_no_device]) and
+    /// rtl_433 decoded something from it, or it is the other path's capture of a dropped burst;
+    /// with it, the other path's capture of its burst that has its outcome and adds no device.
+    fn duplicates(&mut self, captures: &[Capture], at: usize, gone: &HashSet<u32>) -> Vec<u32> {
+        let c = &captures[at];
+        let unknown = |c: &Capture| c.status == CaptureStatus::Unknown && c.own_tx.is_none();
+        let Some(outcome) = c.rtl433.as_ref().filter(|_| self.on && unknown(c)) else {
+            return Vec::new();
+        };
+        let follows_dropped = burst(c).is_some_and(|b| self.dropped_bursts.contains(&b));
+        if (outcome.messages.is_empty() && !follows_dropped) || !self.adds_no_device(captures, c, gone) {
+            return Vec::new();
+        }
+        let mut gone = gone.clone();
+        gone.insert(c.id);
+        let mut drop = vec![c.id];
+        for other in captures.iter().filter(|other| c.same_burst_other_path(other)) {
+            if unknown(other) && !gone.contains(&other.id) && self.adds_no_device(captures, other, &gone) {
+                drop.push(other.id);
+            }
+        }
+        self.dropped_bursts.extend(burst(c));
+        self.dropped += drop.len();
+        drop
+    }
 }
 
 /// The copies a capture's new rtl_433 outcome makes ([Verdict::CopyOf]): when the capture at `at`
@@ -196,7 +277,35 @@ impl Rtl433State {
                 o.hidden = Some(verdict);
             }
         }
+        let gone: HashSet<u32> = self.dropping.iter().copied().collect();
+        let drop = self.one.duplicates(captures, at, &gone);
+        self.dropping.extend(drop);
         notices
+    }
+
+    /// Whether `c` waits for rtl_433 before it may be saved, with `one_per_device`: an unknown
+    /// capture the job is to classify (it may be a device's later capture, which is not saved).
+    /// Not once rtl_433 stopped, or failed on it.
+    pub(super) fn holds_back(&self, c: &Capture) -> bool {
+        self.one.on
+            && self.classifier.is_some()
+            && c.status == CaptureStatus::Unknown
+            && c.own_tx.is_none()
+            && c.rtl433.is_none()
+            && !c.raw_pairs.is_empty()
+            && !self.errors.contains(&c.id)
+    }
+
+    /// These are the rtl_433 messages of session.db captures that are not in the list: for
+    /// `one_per_device`, their devices have their capture. (Told at startup, maybe before the job
+    /// starts.)
+    pub(super) fn remember_stored<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>) {
+        self.one.stored.extend(messages.into_iter().filter_map(identity));
+    }
+
+    /// The saved session is gone (`:clear`): no device has a stored capture any more.
+    pub(super) fn forget_stored(&mut self) {
+        self.one.stored.clear();
     }
 
     /// Hand the job the unknown captures it was not given yet, once its checks passed: to classify,
@@ -245,6 +354,10 @@ impl Rtl433State {
         if failed > 0 {
             text.push_str(&format!(", {failed} failed (kat.log)"));
         }
+        if self.one.dropped > 0 {
+            let dropped = self.one.dropped;
+            text.push_str(&format!(", {dropped} later capture{} of a device dropped (one_per_device)", plural(dropped)));
+        }
         text
     }
 }
@@ -255,6 +368,7 @@ impl App {
         if !self.storage.config.rtl433_enabled {
             return;
         }
+        self.rtl433.one.on = self.storage.config.rtl433_one_per_device;
         let program = self.storage.config.rtl433_program.clone();
         if let Some(notice) = self.rtl433.start(program) {
             self.show_rtl433(notice);
@@ -266,6 +380,24 @@ impl App {
         for notice in self.rtl433.tick(&mut self.captures) {
             self.show_rtl433(notice);
         }
+        let dropped = std::mem::take(&mut self.rtl433.dropping);
+        if !dropped.is_empty() {
+            self.drop_captures(&dropped.into_iter().collect());
+        }
+    }
+
+    /// Take the captures `one_per_device` dropped out of the list, the selection staying on its
+    /// capture, or on its row when that capture goes. No undo: each is a later capture of a device
+    /// the list or session.db already has.
+    fn drop_captures(&mut self, ids: &HashSet<u32>) {
+        let selected_goes = self.selected_capture.and_then(|i| self.captures.get(i)).is_some_and(|c| ids.contains(&c.id));
+        let row = self.selected_row().filter(|_| selected_goes);
+        let (removed, selected) = super::input::remove_where(&mut self.captures, |c| ids.contains(&c.id), self.selected_capture);
+        self.selected_capture = selected;
+        if let Some(row) = row {
+            self.select_row(row);
+        }
+        tracing::debug!("one_per_device dropped {} capture(s)", removed.len());
     }
 
     fn show_rtl433(&mut self, notice: Notice) {
@@ -502,6 +634,140 @@ mod tests {
         let notices = state.file(&mut captures, 1, outcome());
         assert!(matches!(&notices[..], [Notice::Status(msg)] if msg.contains("Future-Device is not in KAT's table")), "{notices:?}");
         assert_eq!(state.file(&mut captures, 2, outcome()), []);
+    }
+
+    /// State with `one_per_device` on.
+    fn one_per_device() -> Rtl433State {
+        let mut state = Rtl433State::default();
+        state.one.on = true;
+        state
+    }
+
+    /// File `models` (each message id 185, channel 1) for capture `id`; the ids dropped with it,
+    /// which leave `captures` as they leave the app's list.
+    fn file_models(state: &mut Rtl433State, captures: &mut Vec<Capture>, id: u32, models: &[&str]) -> Vec<u32> {
+        let outcome = Rtl433Outcome { messages: models.iter().map(|m| message(m)).collect(), hidden: None };
+        state.file(captures, id, outcome);
+        let dropped = std::mem::take(&mut state.dropping);
+        captures.retain(|c| !dropped.contains(&c.id));
+        dropped
+    }
+
+    #[test]
+    fn one_per_device_keeps_the_first_capture_of_a_device() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=3).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        assert_eq!(file_models(&mut state, &mut captures, 1, &["Nexus-TH"]), [] as [u32; 0], "the first");
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH"]), [2], "a later one");
+        // A remote's later capture too: one per device, whatever it is.
+        assert_eq!(file_models(&mut state, &mut captures, 3, &["Generic-Remote"]), [] as [u32; 0]);
+        captures.push(capture(4, RfModulation::AM, 300_000_000, None));
+        assert_eq!(file_models(&mut state, &mut captures, 4, &["Generic-Remote"]), [4]);
+        assert!(state.status(&captures, true).ends_with(", 2 later captures of a device dropped (one_per_device)"));
+
+        let mut off = Rtl433State::default();
+        let mut captures: Vec<Capture> = (1..=2).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        file_models(&mut off, &mut captures, 1, &["Nexus-TH"]);
+        assert_eq!(file_models(&mut off, &mut captures, 2, &["Nexus-TH"]), [] as [u32; 0], "off: every capture stays");
+    }
+
+    /// A message without a real id names no device: a keyfob a decoder labels (id 0, or none, in
+    /// the corpus) must not shrink to one capture.
+    #[test]
+    fn a_capture_with_a_message_without_a_real_id_is_kept() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=4).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        let no_id = |id: serde_json::Value| {
+            let serde_json::Value::Object(mut fields) = serde_json::json!({"channel": 1}) else { unreachable!("a JSON object") };
+            if !id.is_null() {
+                fields.insert("id".to_string(), id);
+            }
+            Rtl433Outcome { messages: vec![Message { protocol: 19, model: "Nexus-TH".to_string(), fields }], hidden: None }
+        };
+        for (id, value) in [(1, serde_json::json!(0)), (2, serde_json::json!(0)), (3, serde_json::Value::Null)] {
+            state.file(&mut captures, id, no_id(value));
+        }
+        assert!(state.dropping.is_empty(), "{:?}", state.dropping);
+        // A known device and a message without an id: kept for the latter.
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        let mut both = no_id(serde_json::json!(0));
+        both.messages.push(message("Nexus-TH"));
+        state.file(&mut captures, 4, both);
+        assert!(state.dropping.is_empty(), "{:?}", state.dropping);
+    }
+
+    #[test]
+    fn a_device_with_its_capture_in_session_db_has_none_added() {
+        let mut state = one_per_device();
+        state.remember_stored(&[message("Nexus-TH")]);
+        let mut captures = vec![capture(1, RfModulation::AM, 1_000, None), capture(2, RfModulation::AM, 60_000_000, None)];
+        assert_eq!(file_models(&mut state, &mut captures, 1, &["Nexus-TH"]), [1]);
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Inkbird-ITH20R"]), [] as [u32; 0], "another device");
+        state.forget_stored();
+        captures.push(capture(3, RfModulation::AM, 120_000_000, None));
+        assert_eq!(file_models(&mut state, &mut captures, 3, &["Nexus-TH"]), [] as [u32; 0], "after :clear");
+    }
+
+    /// The other demodulator path's capture of a dropped burst goes with it, whichever is
+    /// answered first, unless it adds a device; the first burst's keeps its other path.
+    #[test]
+    fn the_other_path_of_a_dropped_burst_goes_with_it() {
+        let mut state = one_per_device();
+        let burst = |id, rf, start_us| capture(id, rf, start_us, None);
+        let mut captures = vec![
+            burst(1, RfModulation::AM, 1_000),
+            burst(2, RfModulation::FM, 1_000),
+            burst(3, RfModulation::AM, 60_000_000),
+            burst(4, RfModulation::FM, 60_000_000),
+            burst(5, RfModulation::AM, 120_000_000),
+            burst(6, RfModulation::FM, 120_000_000),
+            burst(7, RfModulation::AM, 180_000_000),
+            burst(8, RfModulation::FM, 180_000_000),
+        ];
+        assert_eq!(file_models(&mut state, &mut captures, 1, &["Nexus-TH"]), [] as [u32; 0]);
+        assert_eq!(file_models(&mut state, &mut captures, 2, &[]), [] as [u32; 0], "the first burst's other path");
+        // The other path answered first, then the duplicate.
+        assert_eq!(file_models(&mut state, &mut captures, 4, &[]), [] as [u32; 0]);
+        assert_eq!(file_models(&mut state, &mut captures, 3, &["Nexus-TH"]), [3, 4]);
+        // The duplicate first, then its other path.
+        assert_eq!(file_models(&mut state, &mut captures, 5, &["Nexus-TH"]), [5]);
+        assert_eq!(file_models(&mut state, &mut captures, 6, &[]), [6]);
+        // An other path that adds a device stays.
+        assert_eq!(file_models(&mut state, &mut captures, 7, &["Nexus-TH"]), [7]);
+        assert_eq!(file_models(&mut state, &mut captures, 8, &["Generic-Remote"]), [] as [u32; 0]);
+    }
+
+    #[test]
+    fn a_decoded_capture_and_kats_own_transmission_are_never_dropped() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=3).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        captures[1].status = CaptureStatus::Decoded;
+        captures[2].own_tx = Some("HackRF".to_string());
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH"]), [] as [u32; 0]);
+        assert_eq!(file_models(&mut state, &mut captures, 3, &["Nexus-TH"]), [] as [u32; 0]);
+    }
+
+    /// With `one_per_device` an unknown capture waits for rtl_433's answer before it is saved:
+    /// not once it has the answer, once rtl_433 failed on it, or once rtl_433 stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_waiting_for_rtl433_is_held_back_from_the_save() {
+        let mut state = ready("fake-rtl_433-ok");
+        let waiting = capture(1, RfModulation::AM, 1_000, None);
+        assert!(!state.holds_back(&waiting), "one_per_device is off");
+        state.one.on = true;
+        assert!(state.holds_back(&waiting));
+        assert!(!state.holds_back(&capture(2, RfModulation::AM, 2_000, Some((&["Nexus-TH"], None)))), "answered");
+        let mut decoded = capture(3, RfModulation::AM, 3_000, None);
+        decoded.status = CaptureStatus::Decoded;
+        assert!(!state.holds_back(&decoded));
+        assert!(!state.holds_back(&Capture::from_pairs_with_rf(4, 433_920_000, Vec::new(), None)), "no pulses");
+        state.errors.insert(1);
+        assert!(!state.holds_back(&waiting), "rtl_433 failed on it");
+        state.errors.clear();
+        state.stop("gone".to_string());
+        assert!(!state.holds_back(&waiting), "rtl_433 stopped");
     }
 
     #[test]

@@ -195,6 +195,10 @@ pub struct LoadedSession {
     pub rows: Vec<StoredRow>,
     /// Captures saved in all, also those not to be restored (beyond `max_captures`).
     pub total: usize,
+    /// rtl_433's messages of the session.db captures not offered (older than the newest
+    /// `max_captures`): with `[rtl433] one_per_device` their devices have their capture there.
+    /// Empty for a session.json, which offers all it holds.
+    pub unrestored_rtl433: Vec<crate::classify::rtl433::Message>,
 }
 
 impl LoadedSession {
@@ -271,6 +275,7 @@ fn finish_load(read: ReadSession) -> LoadedSession {
         skipped,
         rows: Vec::new(),
         total,
+        unrestored_rtl433: Vec::new(),
     }
 }
 
@@ -389,6 +394,21 @@ pub fn capture_fingerprint(c: &Capture) -> u64 {
     c.key_recovery.hash(&mut h);
     // rtl_433's outcome comes after the capture, from the classifier job.
     c.rtl433.as_ref().map(|o| (o.messages.len(), o.hidden)).hash(&mut h);
+    h.finish()
+}
+
+/// [fingerprint], and which captures are `held` back from the save ([SessionWriter::save]): one
+/// let go is saved with the next autosave. Holding none, it is [fingerprint].
+pub fn fingerprint_holding(captures: &[Capture], next_capture_id: u32, held: &HashSet<u32>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if held.is_empty() {
+        return fingerprint(captures, next_capture_id);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint(captures, next_capture_id).hash(&mut h);
+    let mut ids: Vec<u32> = held.iter().copied().collect();
+    ids.sort_unstable();
+    ids.hash(&mut h);
     h.finish()
 }
 
@@ -516,13 +536,14 @@ impl SessionWriter {
         }
     }
 
-    /// Queue a save of the list.
-    pub fn save(&mut self, captures: &[Capture], next_capture_id: u32) {
+    /// Queue a save of the list, leaving out the captures `held` back (they wait for rtl_433,
+    /// `[rtl433] one_per_device`; a row one already has in session.db stays as it is).
+    pub fn save(&mut self, captures: &[Capture], next_capture_id: u32, held: &HashSet<u32>) {
         let sent = match &mut self.backend {
             Backend::Json { tx, max_captures } => {
-                send(tx, json::Job::Save(json::SessionSnapshot::new(captures, next_capture_id, *max_captures)))
+                send(tx, json::Job::Save(json::SessionSnapshot::new(captures, next_capture_id, *max_captures, held)))
             }
-            Backend::Sqlite { tx, rows } => send(tx, db::Job::Save(rows.changes(captures, next_capture_id))),
+            Backend::Sqlite { tx, rows } => send(tx, db::Job::Save(rows.changes(captures, next_capture_id, held))),
         };
         self.note_sent(sent);
     }
@@ -573,8 +594,9 @@ impl SessionWriter {
 
     /// Queue a last save of the list (if any), then wait until every queued job is done.
     pub fn finish(&mut self, last: Option<(&[Capture], u32)>) {
+        // Everything, also what waits for rtl_433: its answer will not come any more.
         if let Some((captures, next_capture_id)) = last {
-            self.save(captures, next_capture_id);
+            self.save(captures, next_capture_id, &HashSet::new());
         }
         match &mut self.backend {
             Backend::Json { tx, .. } => *tx = None,
@@ -729,6 +751,17 @@ mod tests {
         let s = s.newest(2);
         assert_eq!(ids(&s.captures), vec![3, 4]);
         assert_eq!(s.rows.iter().map(|r| r.key).collect::<Vec<_>>(), vec![30, 40]);
+    }
+
+    /// Holding none it is the plain fingerprint (no extra save at the start); which captures are
+    /// held changes it, so one let go is saved.
+    #[test]
+    fn the_held_captures_count_for_the_fingerprint() {
+        let captures: Vec<Capture> = (1..=3).map(full_capture).collect();
+        assert_eq!(fingerprint_holding(&captures, 4, &HashSet::new()), fingerprint(&captures, 4));
+        let one = fingerprint_holding(&captures, 4, &HashSet::from([3]));
+        assert_ne!(one, fingerprint(&captures, 4));
+        assert_ne!(one, fingerprint_holding(&captures, 4, &HashSet::from([2])));
     }
 
     #[test]

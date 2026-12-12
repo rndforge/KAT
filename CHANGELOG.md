@@ -20,7 +20,10 @@ All notable changes to KAT are documented here.
   that no rule confirms yet (a sensor's first sightings, or a keyfob a decoder takes for a sensor)
   stays in the list, dimmed. `:rtl433` tells how many were found, `:rtl433 show` lists them
   (dimmed) and `:rtl433 hide` hides them again; `proto:rtl_433` filters for rtl_433's signals.
-  Nothing is deleted, and the result is kept in the session.
+  Nothing is deleted, and the result is kept in the session. With `[rtl433] one_per_device = true`
+  the list and the saved session keep one capture per device rtl_433 decodes, the first: a later
+  capture of a device is dropped and never written to `session.json` or `session.db` (a message
+  without an id names no device, so its capture is kept).
 - **The session can be saved in `session.db`, a SQLite database that keeps far more captures**
   (`[session] session_db = true`; the default is still `session.json`). An autosave writes only
   the captures that are new or changed, instead of rewriting `session.json` whole (about 5 MB per

@@ -14,6 +14,7 @@
 //! directory fsync) with owner-only permissions; an empty session removes the file instead of
 //! writing an empty one, unless a session.db is there (see [`write_session_atomic`]).
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -47,7 +48,7 @@ pub struct SessionSnapshot {
 }
 
 /// The newest `max_captures` captures (list order; 0 = no limit).
-pub fn newest(captures: &[Capture], max_captures: usize) -> &[Capture] {
+pub fn newest<T>(captures: &[T], max_captures: usize) -> &[T] {
     if max_captures == 0 || captures.len() <= max_captures {
         captures
     } else {
@@ -57,14 +58,17 @@ pub fn newest(captures: &[Capture], max_captures: usize) -> &[Capture] {
 
 impl SessionSnapshot {
     /// Snapshot of the newest `max_captures` captures (0 = all).
-    pub fn new(captures: &[Capture], next_capture_id: u32, max_captures: usize) -> Self {
+    /// The newest `max_captures` of `captures`, leaving out those `held` back (they wait for
+    /// rtl_433: `[rtl433] one_per_device` does not save a device's second capture).
+    pub fn new(captures: &[Capture], next_capture_id: u32, max_captures: usize, held: &HashSet<u32>) -> Self {
+        let kept: Vec<&Capture> = captures.iter().filter(|c| !held.contains(&c.id)).collect();
         Self {
             format: SESSION_FORMAT.to_string(),
             version: SESSION_VERSION,
             kat_version: KAT_VERSION.to_string(),
             saved_at: Utc::now(),
             next_capture_id,
-            captures: newest(captures, max_captures).to_vec(),
+            captures: newest(&kept, max_captures).iter().map(|&c| c.clone()).collect(),
         }
     }
 }
@@ -387,7 +391,7 @@ mod tests {
         decoded.received_rf = Some(RfModulation::AM);
         decoded.data_extra = None;
         let captures = vec![full_capture(3), decoded, unknown];
-        let snap = SessionSnapshot::new(&captures, 17, 0);
+        let snap = SessionSnapshot::new(&captures, 17, 0, &HashSet::new());
         write_session_atomic(&paths, &snap).unwrap();
         assert!(!paths.json_tmp.exists(), "temp file must be renamed away");
 
@@ -432,7 +436,7 @@ mod tests {
         fs::write(&paths.json, "old").unwrap();
         fs::set_permissions(&paths.json, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&paths.json_tmp, "stale").unwrap();
-        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0, &HashSet::new())).unwrap();
         let mode = fs::metadata(&paths.json).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!paths.json_tmp.exists());
@@ -444,12 +448,12 @@ mod tests {
     fn an_empty_session_removes_the_file() {
         let dir = temp_dir("empty");
         let paths = SessionPaths::in_dir(&dir);
-        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0, &HashSet::new())).unwrap();
         assert!(paths.json.exists());
-        write_session_atomic(&paths, &SessionSnapshot::new(&[], 2, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&[], 2, 0, &HashSet::new())).unwrap();
         assert!(!paths.json.exists());
         assert!(matches!(load_session(&paths.json), SessionLoad::Missing));
-        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&[full_capture(1)], 2, 0, &HashSet::new())).unwrap();
         backup_session(&paths).unwrap();
         assert!(paths.json_backup.exists() && !paths.json.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -538,16 +542,25 @@ mod tests {
         assert_eq!(s.next_capture_id, 6);
     }
 
+    /// A capture held back (it waits for rtl_433) is not written; the newest `max_captures` are
+    /// counted without it.
+    #[test]
+    fn a_held_capture_is_left_out_of_the_file() {
+        let captures: Vec<Capture> = (1..=5).map(full_capture).collect();
+        assert_eq!(ids(&SessionSnapshot::new(&captures, 6, 3, &HashSet::from([5])).captures), vec![2, 3, 4]);
+        assert_eq!(ids(&SessionSnapshot::new(&captures, 6, 0, &HashSet::from([2, 4])).captures), vec![1, 3, 5]);
+    }
+
     #[test]
     fn max_captures_keeps_the_newest_on_save_and_restore() {
         let captures: Vec<Capture> = (1..=5).map(full_capture).collect();
-        let snap = SessionSnapshot::new(&captures, 6, 3);
+        let snap = SessionSnapshot::new(&captures, 6, 3, &HashSet::new());
         assert_eq!(ids(&snap.captures), vec![3, 4, 5]);
-        assert_eq!(SessionSnapshot::new(&captures, 6, 0).captures.len(), 5);
+        assert_eq!(SessionSnapshot::new(&captures, 6, 0, &HashSet::new()).captures.len(), 5);
 
         let dir = temp_dir("max");
         let paths = SessionPaths::in_dir(&dir);
-        write_session_atomic(&paths, &SessionSnapshot::new(&captures, 6, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&captures, 6, 0, &HashSet::new())).unwrap();
         let loaded = startup(&paths, 2).restore.expect("offered");
         assert_eq!((ids(&loaded.captures), loaded.total), (vec![4, 5], 5));
         let _ = fs::remove_dir_all(&dir);
@@ -613,7 +626,7 @@ mod tests {
         let mut w = SessionWriter::spawn(paths.clone(), &json);
         for n in 1..=5 {
             let captures: Vec<Capture> = (1..=n).map(full_capture).collect();
-            w.save(&captures, n + 1);
+            w.save(&captures, n + 1, &HashSet::new());
         }
         w.finish(None);
         let SessionLoad::Loaded(s) = load_session(&paths.json) else { panic!("saved") };
@@ -623,7 +636,7 @@ mod tests {
         // A clear queued after a save deletes everything; a save after the clear is written.
         fs::write(&paths.json_backup, "old").unwrap();
         let mut w = SessionWriter::spawn(paths.clone(), &json);
-        w.save(&[full_capture(1)], 2);
+        w.save(&[full_capture(1)], 2, &HashSet::new());
         w.clear();
         w.finish(None);
         assert!(!super::super::session_files_exist(&paths));
@@ -659,7 +672,7 @@ mod tests {
         let dir = temp_dir("loadtime");
         let paths = SessionPaths::in_dir(&dir);
         let t = Instant::now();
-        write_session_atomic(&paths, &SessionSnapshot::new(&captures, 101, 0)).unwrap();
+        write_session_atomic(&paths, &SessionSnapshot::new(&captures, 101, 0, &HashSet::new())).unwrap();
         let write = t.elapsed();
         let size = fs::metadata(&paths.json).unwrap().len();
         let t = Instant::now();
