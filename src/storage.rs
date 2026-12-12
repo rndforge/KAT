@@ -419,10 +419,10 @@ session_keep = {session_keep}
 
 [rtl433]
 ; Run rtl_433 (25.12 or newer; a separate program, https://github.com/merbanan/rtl_433) on every
-; unknown capture, in the background, to find the weather sensors, tyre pressure sensors and
-; meters among them. Such a capture is hidden from the list and marked Sensor when rtl_433 decodes
-; the same message from it twice, or a device it decoded from two earlier captures in the last
-; 10 minutes. What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT
+; unknown capture, in the background. A signal it decodes is listed with the protocol rtl_433;
+; the detail panel says what it is. The weather sensors, tyre pressure sensors and meters among
+; them are hidden from the list when rtl_433 decodes the same message from one twice, or a device
+; it decoded from two earlier captures in the last 10 minutes. What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT
 ; does not know, is never hidden, and nothing is deleted: :rtl433 show lists the sensors,
 ; :rtl433 hide hides them again.
 enabled = {rtl433_enabled}

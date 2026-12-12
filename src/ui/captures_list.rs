@@ -531,9 +531,9 @@ fn rtl433_device(message: &Message) -> String {
     text
 }
 
-/// The "rtl_433:" and "Sensor:" fields of an unknown capture: what rtl_433 decoded from it (the
-/// message the verdict names, else the first), and whether that makes it a sensor the list may
-/// hide, and why ([crate::classify::rules]).
+/// The "rtl_433:" and "Sensor:" fields of an unknown capture rtl_433 found something in: what it
+/// decoded (the message the verdict names, else the first) and what kind of device that is, and
+/// whether that makes it a sensor the list may hide, and why ([crate::classify::rules]).
 fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
     let dim = Style::default().fg(Color::DarkGray);
     let named = match outcome.hidden {
@@ -545,7 +545,8 @@ fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
         Some(message) => {
             let more = outcome.messages.len() - 1;
             let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-            Span::styled(format!("{}{more}", rtl433_device(message)), theme::TEXT)
+            let kind = class_of(&message.model).map_or("a model not in KAT's table", DeviceClass::label);
+            Span::styled(format!("{} — {kind}{more}", rtl433_device(message)), theme::TEXT)
         }
     };
     let not_hidden = || {
@@ -699,8 +700,9 @@ fn signal_detail_lines(
         max,
     ));
 
-    // What rtl_433 made of an unknown capture (config [rtl433]).
-    if let Some(outcome) = &capture.rtl433 {
+    // What rtl_433 found in an unknown capture (config [rtl433]); nothing for one it decoded
+    // nothing from, which stays plain Unknown.
+    if let Some(outcome) = capture.rtl433_found() {
         lines.extend(detail_row(rtl433_fields(outcome), max));
     }
 
@@ -1026,7 +1028,7 @@ mod tests {
         let outcome = |messages: Vec<Message>, hidden| Rtl433Outcome { messages, hidden };
         assert_eq!(
             fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))))),
-            "rtl_433: Nexus-TH id 185 ch 1 (+1 more) | Sensor: yes: repeated in the capture"
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: yes: repeated in the capture"
         );
         assert_eq!(
             fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))))),
@@ -1036,11 +1038,11 @@ mod tests {
         let remote = message("Generic-Remote", serde_json::json!({"id": "0x1234", "cmd": 8}));
         assert_eq!(
             fields_text(&rtl433_fields(&outcome(vec![remote], None))),
-            "rtl_433: Generic-Remote id 0x1234 | Sensor: no: a remote"
+            "rtl_433: Generic-Remote id 0x1234 — remote | Sensor: no: a remote"
         );
         assert_eq!(
             fields_text(&rtl433_fields(&outcome(vec![nexus], None))),
-            "rtl_433: Nexus-TH id 185 ch 1 | Sensor: not confirmed (once, not repeated)"
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor | Sensor: not confirmed (once, not repeated)"
         );
     }
 

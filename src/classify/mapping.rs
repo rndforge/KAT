@@ -45,6 +45,18 @@ impl DeviceClass {
     pub fn is_filterable(self) -> bool {
         matches!(self, DeviceClass::Sensor | DeviceClass::Tpms | DeviceClass::Meter)
     }
+
+    /// What kind of device the class is, as the detail panel names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceClass::Sensor => "sensor",
+            DeviceClass::Tpms => "tyre pressure sensor",
+            DeviceClass::Meter => "meter",
+            DeviceClass::Security => "alarm system device",
+            DeviceClass::Remote => "remote",
+            DeviceClass::Other => "unclassified device",
+        }
+    }
 }
 
 /// The class of an rtl_433 `model`; None for a model the table does not list (from a newer

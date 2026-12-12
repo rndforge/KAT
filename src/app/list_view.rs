@@ -21,7 +21,7 @@
 use crossterm::event::KeyCode;
 
 use super::{App, InputMode};
-use crate::capture::Capture;
+use crate::capture::{Capture, RTL433_PROTOCOL};
 use crate::radio::hopper::format_mhz;
 
 /// A column of the list, or the vehicle and the file a capture carries besides: what `:sort` and
@@ -136,7 +136,8 @@ impl Column {
         match self {
             Column::Id => Some(Key::Number(i64::from(c.id))),
             Column::Time => Some(Key::Number(c.timestamp.timestamp_millis())),
-            Column::Protocol => c.protocol.as_deref().map(text),
+            // A signal only rtl_433 decoded sorts as "rtl_433", the name the column shows.
+            Column::Protocol => c.protocol.as_deref().or(c.rtl433_found().map(|_| RTL433_PROTOCOL)).map(text),
             Column::Freq => Some(Key::Number(i64::from(c.frequency))),
             Column::Radio => c.radio.as_deref().map(text),
             Column::Serial => c.serial.map(|s| Key::Number(i64::from(s))),
@@ -632,16 +633,16 @@ mod tests {
         list[3].rtl433 = outcome(Some(crate::classify::rules::Verdict::CopyOf(9)));
         assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 4, 5]);
         assert_eq!(visible(&list, "", Sort::default(), false), vec![0, 1, 2, 3, 4, 5]);
-        // Listed, a sensor is marked: the filter finds it by its status.
-        assert_eq!(visible(&list, "status:sensor", Sort::default(), false), vec![3]);
+        // Listed, a sensor is rtl_433's: the filter finds it by its protocol.
+        assert_eq!(visible(&list, "proto:rtl_433", Sort::default(), false), vec![3]);
         // An outcome that hides nothing, and a decoded capture, stay in the list.
         list[3].rtl433 = outcome(None);
         list[0].rtl433 = outcome(Some(crate::classify::rules::Verdict::CopyOf(9)));
         assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
     }
 
-    /// A sensor no rule confirmed stays in the list while the sensors are hidden. Its status,
-    /// "Sensor?", lets the filter find it, and leave it out with the others (`!sensor`).
+    /// A sensor no rule confirmed stays in the list while the sensors are hidden. Its protocol,
+    /// "rtl_433", lets the filter find it, and leave it out with the others (`!rtl_433`).
     #[test]
     fn a_sensor_no_rule_confirmed_stays_in_the_list() {
         let mut list = list();
@@ -649,8 +650,9 @@ mod tests {
         let nexus = crate::classify::rtl433::Message { protocol: 1, model: "Nexus-TH".to_string(), fields };
         list[3].rtl433 = Some(crate::capture::Rtl433Outcome { messages: vec![nexus], hidden: None });
         assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(visible(&list, "status:sensor?", Sort::default(), true), vec![3]);
-        assert_eq!(visible(&list, "!sensor", Sort::default(), true), vec![0, 1, 2, 4, 5]);
+        assert_eq!(visible(&list, "proto:rtl_433", Sort::default(), true), vec![3]);
+        assert_eq!(visible(&list, "!rtl_433", Sort::default(), true), vec![0, 1, 2, 4, 5]);
+        assert_eq!(visible(&list, "status:unknown", Sort::default(), true), vec![3], "KAT did not decode it");
     }
 
     #[test]
