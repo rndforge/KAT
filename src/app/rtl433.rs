@@ -72,10 +72,13 @@ pub struct Rtl433State {
 /// [identity]), the first one; a later capture of a device is dropped ([OnePerDevice::duplicates]).
 /// A message without a real id names no device: a capture holding one is kept, so keyfobs a
 /// decoder labels (without an id, or id 0, in the corpus described in src/classify/rules.rs)
-/// do not shrink to one.
+/// do not shrink to one. Only captures of this run are dropped: a restored one is in the saved
+/// session already, and stays.
 #[derive(Default)]
 struct OnePerDevice {
     on: bool,
+    /// Captures restored from the saved session: never dropped, never held back.
+    saved: HashSet<u32>,
     /// Devices whose capture is in session.db but not in the list (not restored). Captures
     /// `session_keep` deletes later stay in here until the next start.
     stored: HashSet<Device>,
@@ -118,7 +121,7 @@ impl OnePerDevice {
     /// with it, the other path's capture of its burst that has its outcome and adds no device.
     fn duplicates(&mut self, captures: &[Capture], at: usize, gone: &HashSet<u32>) -> Vec<u32> {
         let c = &captures[at];
-        let unknown = |c: &Capture| c.status == CaptureStatus::Unknown && c.own_tx.is_none();
+        let unknown = |c: &Capture| c.status == CaptureStatus::Unknown && c.own_tx.is_none() && !self.saved.contains(&c.id);
         let Some(outcome) = c.rtl433.as_ref().filter(|_| self.on && unknown(c)) else {
             return Vec::new();
         };
@@ -137,6 +140,11 @@ impl OnePerDevice {
         self.dropped_bursts.extend(burst(c));
         self.dropped += drop.len();
         drop
+    }
+
+    /// Whether `c` could be dropped once it has its answer: an unknown capture of this run.
+    fn droppable(&self, c: &Capture) -> bool {
+        self.on && c.status == CaptureStatus::Unknown && c.own_tx.is_none() && !self.saved.contains(&c.id)
     }
 }
 
@@ -277,23 +285,54 @@ impl Rtl433State {
                 o.hidden = Some(verdict);
             }
         }
-        let gone: HashSet<u32> = self.dropping.iter().copied().collect();
-        let drop = self.one.duplicates(captures, at, &gone);
-        self.dropping.extend(drop);
+        self.drop_duplicate(captures, at);
         notices
     }
 
-    /// Whether `c` waits for rtl_433 before it may be saved, with `one_per_device`: an unknown
-    /// capture the job is to classify (it may be a device's later capture, which is not saved).
-    /// Not once rtl_433 stopped, or failed on it.
-    pub(super) fn holds_back(&self, c: &Capture) -> bool {
-        self.one.on
-            && self.classifier.is_some()
-            && c.status == CaptureStatus::Unknown
-            && c.own_tx.is_none()
-            && c.rtl433.is_none()
-            && !c.raw_pairs.is_empty()
-            && !self.errors.contains(&c.id)
+    /// Mark `captures[at]` to be dropped when it is a later capture of a device
+    /// ([OnePerDevice::duplicates]). A capture kept but hidden as the copy of one dropped is no
+    /// copy any more: it holds a device of its own.
+    fn drop_duplicate(&mut self, captures: &mut [Capture], at: usize) {
+        let gone: HashSet<u32> = self.dropping.iter().copied().collect();
+        let drop = self.one.duplicates(captures, at, &gone);
+        for outcome in captures.iter_mut().filter(|c| !drop.contains(&c.id)).filter_map(|c| c.rtl433.as_mut()) {
+            if matches!(outcome.hidden, Some(Verdict::CopyOf(id)) if drop.contains(&id)) {
+                outcome.hidden = None;
+            }
+        }
+        self.dropping.extend(drop);
+    }
+
+    /// The captures the save leaves out for now, with `one_per_device`: those that wait for
+    /// rtl_433 (each may be a device's later capture, which is never saved), and the other
+    /// demodulator path's capture of their burst (it goes when its burst does). Not once rtl_433
+    /// stopped or failed on a capture, and never a restored one.
+    pub(super) fn held(&self, captures: &[Capture]) -> HashSet<u32> {
+        if self.classifier.is_none() {
+            return HashSet::new();
+        }
+        let waits = |c: &Capture| {
+            self.one.droppable(c) && c.rtl433.is_none() && !c.raw_pairs.is_empty() && !self.errors.contains(&c.id)
+        };
+        let bursts: HashSet<(u64, u64)> = captures.iter().filter(|c| waits(c)).filter_map(burst).collect();
+        let with_waiting = |c: &Capture| self.one.droppable(c) && burst(c).is_some_and(|b| bursts.contains(&b));
+        captures.iter().filter(|c| waits(c) || with_waiting(c)).map(|c| c.id).collect()
+    }
+
+    /// These captures were restored from the saved session: `one_per_device` keeps them.
+    pub(super) fn restored(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.one.saved.extend(ids);
+    }
+
+    /// Check the captures of this run again, once the saved session's devices are known (they
+    /// were not while the restore prompt waited): a capture of a device the saved session has is
+    /// dropped now.
+    pub(super) fn recheck(&mut self, captures: &mut [Capture]) {
+        for at in 0..captures.len() {
+            if captures[at].rtl433.is_some() && !self.dropping.contains(&captures[at].id) {
+                self.drop_duplicate(captures, at);
+            }
+        }
     }
 
     /// These are the rtl_433 messages of session.db captures that are not in the list: for
@@ -748,26 +787,78 @@ mod tests {
         assert_eq!(file_models(&mut state, &mut captures, 3, &["Nexus-TH"]), [] as [u32; 0]);
     }
 
-    /// With `one_per_device` an unknown capture waits for rtl_433's answer before it is saved:
-    /// not once it has the answer, once rtl_433 failed on it, or once rtl_433 stopped.
+    /// With `one_per_device` an unknown capture of this run waits for rtl_433's answer before it
+    /// is saved, and so does the other path's capture of its burst, answered or not. Not: one
+    /// answered on its own, a restored one, once rtl_433 failed on it, or once rtl_433 stopped.
     #[cfg(unix)]
     #[test]
     fn a_capture_waiting_for_rtl433_is_held_back_from_the_save() {
         let mut state = ready("fake-rtl_433-ok");
-        let waiting = capture(1, RfModulation::AM, 1_000, None);
-        assert!(!state.holds_back(&waiting), "one_per_device is off");
-        state.one.on = true;
-        assert!(state.holds_back(&waiting));
-        assert!(!state.holds_back(&capture(2, RfModulation::AM, 2_000, Some((&["Nexus-TH"], None)))), "answered");
-        let mut decoded = capture(3, RfModulation::AM, 3_000, None);
+        let mut decoded = capture(4, RfModulation::AM, 4_000, None);
         decoded.status = CaptureStatus::Decoded;
-        assert!(!state.holds_back(&decoded));
-        assert!(!state.holds_back(&Capture::from_pairs_with_rf(4, 433_920_000, Vec::new(), None)), "no pulses");
+        let captures = vec![
+            capture(1, RfModulation::AM, 1_000, None),
+            // Its burst's other path, answered: it goes if #1 goes.
+            capture(2, RfModulation::FM, 1_000, Some((&[], None))),
+            capture(3, RfModulation::AM, 3_000, Some((&["Nexus-TH"], None))),
+            decoded,
+            Capture::from_pairs_with_rf(5, 433_920_000, Vec::new(), None),
+            capture(6, RfModulation::AM, 6_000, None),
+        ];
+        assert!(state.held(&captures).is_empty(), "one_per_device is off");
+        state.one.on = true;
+        assert_eq!(state.held(&captures), HashSet::from([1, 2, 6]));
+        state.restored([6]);
+        assert_eq!(state.held(&captures), HashSet::from([1, 2]), "restored: in the saved session already");
         state.errors.insert(1);
-        assert!(!state.holds_back(&waiting), "rtl_433 failed on it");
+        assert!(state.held(&captures).is_empty(), "rtl_433 failed on #1");
         state.errors.clear();
         state.stop("gone".to_string());
-        assert!(!state.holds_back(&waiting), "rtl_433 stopped");
+        assert!(state.held(&captures).is_empty(), "rtl_433 stopped");
+    }
+
+    /// A capture restored from the saved session is never dropped, nor is the other path of its
+    /// burst dropped with a capture of this run.
+    #[test]
+    fn a_restored_capture_is_never_dropped() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=3).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        state.restored([2, 3]);
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH"]), [] as [u32; 0], "saved before");
+        captures.push(capture(4, RfModulation::FM, 180_000_000, Some((&[], None))));
+        state.restored([4]);
+        captures.insert(3, capture(5, RfModulation::AM, 180_000_000, None));
+        assert_eq!(file_models(&mut state, &mut captures, 5, &["Nexus-TH"]), [5], "#4, its other path, was restored");
+    }
+
+    /// What came in while the restore prompt waited is checked against the restored captures and
+    /// session.db's other devices once they are known.
+    #[test]
+    fn captures_of_the_prompt_are_checked_against_the_saved_session() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=3).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        file_models(&mut state, &mut captures, 2, &["Generic-Remote"]);
+        file_models(&mut state, &mut captures, 3, &["Inkbird-ITH20R"]);
+        // 'y': #9 restored, with Nexus-TH; session.db has the remote among its older captures.
+        captures.push(capture(9, RfModulation::AM, 1, Some((&["Nexus-TH"], None))));
+        state.restored([9]);
+        state.remember_stored(&[message("Generic-Remote")]);
+        state.recheck(&mut captures);
+        assert_eq!(std::mem::take(&mut state.dropping), [1, 2]);
+    }
+
+    /// A capture kept beside a dropped one is no copy of it any more: it holds a device of its own.
+    #[test]
+    fn a_kept_copy_of_a_dropped_capture_is_shown_again() {
+        let mut state = one_per_device();
+        let mut captures = vec![capture(1, RfModulation::AM, 1_000, None), capture(2, RfModulation::AM, 60_000_000, None)];
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        captures.push(capture(3, RfModulation::FM, 60_000_000, Some((&["Inkbird-ITH20R"], Some(Verdict::CopyOf(2))))));
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH"]), [2]);
+        let copy = captures.iter().find(|c| c.id == 3).expect("kept: a device of its own");
+        assert_eq!(copy.rtl433.as_ref().and_then(|o| o.hidden), None);
     }
 
     #[test]
