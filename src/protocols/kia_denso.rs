@@ -26,7 +26,7 @@
 //! | 0..18 | Lead | 9 ones and `0010011010` (`0x7FC9A`), the same on all three fobs |
 //! | 19..47 | Fob | 29 bits, constant per fob (`19AC9D77`, `17B74E67`; bit 19 is 0 on the e-Niro's) |
 //! | 48 | 1 | in every frame seen |
-//! | 49..56 | Button | `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist, and for parking `01` Forward, `1E` Backward, `0E` Release (the user named the e-Niro's codes, 2026-12-12); `1F` in every press of the other two |
+//! | 49..56 | Button | `1F` Lock, `0F` Unlock, `07` Trunk, `13` Remote start (on the e-Niro it starts remote parking), and for parking `01` Forward, `1E` Backward, `0E` Release (the user named the e-Niro's codes, 2026-12-12); `1F` in every press of the other two |
 //! | 57 | 0 | in every frame seen |
 //! | 58..110 | Code | changes with every press |
 //! | 111 | 0 | in every frame seen |
@@ -58,15 +58,16 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
 };
 
 /// Button labels, as the user named the e-Niro (SG2) key's codes. A code no key seen sends (the FCC
-/// filings list panic and remote start on other Denso fobs) is shown as a number ("Btn 0xB").
+/// filings list panic on other Denso fobs) is shown as a number ("Btn 0xB").
 fn buttons(_name: &str, code: u8) -> Option<&'static str> {
     match code {
         0x1F => Some("Lock"),
         0x0F => Some("Unlock"),
         0x07 => Some("Trunk"),
-        // Remote parking: the car drives itself in or out of a space, forward or backward while
-        // the key's button is held; letting go sends Release.
-        0x13 => Some("Park assist"),
+        // The button with a circular arrow and "HOLD" under it, the remote start of the filings. On
+        // the e-Niro it readies the car for remote parking: the car then drives itself in or out
+        // of a space while Forward or Backward is held, and letting go sends Release.
+        0x13 => Some("Remote start"),
         0x01 => Some("Forward"),
         0x1E => Some("Backward"),
         0x0E => Some("Release"),
@@ -232,7 +233,7 @@ mod tests {
             assert_eq!((got[0].serial, got[0].button), (Some(0x0C3_5A71), Some(button)), "{button:#X}");
         }
         let named = [0x1F, 0x0F, 0x07, 0x13, 0x01, 0x1E, 0x0E, 0x0B].map(|code| crate::protocols::native_button_name(NAME, code));
-        let want = ["Lock", "Unlock", "Trunk", "Park assist", "Forward", "Backward", "Release", "Btn 0xB"];
+        let want = ["Lock", "Unlock", "Trunk", "Remote start", "Forward", "Backward", "Release", "Btn 0xB"];
         assert_eq!(named, want.map(Some));
     }
 
