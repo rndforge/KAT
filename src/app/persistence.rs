@@ -29,7 +29,7 @@ use super::{App, InputMode};
 use crate::capture::Capture;
 use crate::plural;
 use crate::session::{self, Autosave, LoadedSession, SessionPaths, SessionSettings, SessionWriter, Store};
-use crate::storage::Config;
+use crate::storage::{Config, SessionRestore};
 
 /// Session state owned by [`App`].
 #[derive(Default)]
@@ -52,6 +52,11 @@ fn session_settings(config: &Config) -> SessionSettings {
         max_captures: config.max_captures,
         keep: config.session_keep,
     }
+}
+
+/// What the start does with a saved session: config `session_restore`, else the store's default.
+fn restore_mode(config: &Config) -> SessionRestore {
+    config.session_restore.unwrap_or(SessionRestore::default_for(config.session_db))
 }
 
 /// Drop the pending import files whose captures are already in the list (their `source_file`, the
@@ -175,67 +180,101 @@ impl App {
                 .set_saved(session::fingerprint(&self.captures, self.next_capture_id));
         }
         self.session.paths = Some(paths);
-        if self.session.pending_restore.is_some() {
-            if self.input_mode != InputMode::HackRfNotDetected {
-                self.input_mode = InputMode::SessionRestore;
+        let mode = self.session.pending_restore.is_some().then(|| restore_mode(&self.storage.config));
+        match mode {
+            Some(SessionRestore::Ask) => {
+                if self.input_mode != InputMode::HackRfNotDetected {
+                    self.input_mode = InputMode::SessionRestore;
+                }
             }
-        } else {
-            self.saved_fobs.announce_from(self.next_capture_id);
+            Some(answer) => {
+                // Answered by config.ini: no question, the other startup prompts go on as they were.
+                let message = if answer == SessionRestore::Auto { self.restore_pending() } else { self.decline_pending() };
+                if let Some(message) = message {
+                    // After what startup had to say (a session.json moved into session.db).
+                    self.status_message = Some(match self.status_message.take() {
+                        Some(earlier) => format!("{earlier} · {message}"),
+                        None => message,
+                    });
+                }
+                // The import files may all be in the restored captures.
+                if self.input_mode == InputMode::StartupImport && self.pending_fob_files.is_empty() {
+                    self.input_mode = InputMode::Normal;
+                }
+                self.saved_fobs.announce_from(self.next_capture_id);
+            }
+            None => self.saved_fobs.announce_from(self.next_capture_id),
         }
     }
 
     /// 'y' at the restore prompt.
     fn restore_session(&mut self) {
-        if let Some(mut s) = self.session.pending_restore.take() {
-            let (total, skipped) = (s.total.max(s.captures.len()), s.skipped);
-            // session.json as the store copied a file with unreadable captures aside at the start.
-            let copied = session_settings(&self.storage.config).store == Store::Json
-                && s.origin == session::Origin::JsonFile;
-            let rows = std::mem::take(&mut s.rows);
-            let added = session::restore_into(&mut self.captures, &mut self.next_capture_id, s);
-            // Their rows in session.db: later changes update them, and a capture deleted from the
-            // list deletes its row.
-            if let Some(writer) = &mut self.session.writer {
-                writer.restored(&self.captures[self.captures.len() - added..], &rows);
-            }
-            // autobf: restored undecrypted PSA captures without a search result get one.
-            let ids: Vec<u32> = self.captures.iter().map(|c| c.id).collect();
-            self.auto_bf_listed(ids);
-            // Import files whose captures are already in the restored session are not offered again.
-            let import_dir = self.storage.import_dir().clone();
-            drop_restored_imports(&mut self.pending_fob_files, &self.captures, &import_dir);
-            if added > 0 {
-                self.selected_capture = Some(self.captures.len() - 1);
-            }
-            let mut msg = format!("Restored {added} capture{} from the last session", plural(added));
-            if added < total {
-                msg.push_str(&format!(" (newest {} of {}: max_captures)", added, total));
-            }
-            if skipped > 0 {
-                msg.push_str(&format!("; {} unreadable skipped", skipped));
-                if copied {
-                    msg.push_str(" (copy in session.json.bak)");
-                }
-            }
-            self.status_message = Some(msg);
+        if let Some(message) = self.restore_pending() {
+            self.status_message = Some(message);
         }
         self.saved_fobs.announce_from(self.next_capture_id);
         self.input_mode = self.next_startup_mode();
     }
 
-    /// 'n' at the restore prompt: start fresh ([`session::decline`]).
-    fn decline_session_restore(&mut self) {
-        if let (Some(s), Some(paths)) = (self.session.pending_restore.take(), &self.session.paths) {
-            match session::decline(paths, session_settings(&self.storage.config).store, s.origin) {
-                Ok(message) => self.status_message = Some(message.to_string()),
-                Err(e) => {
-                    tracing::warn!("{e}");
-                    self.last_error = Some(e);
-                }
+    /// Restore the pending session (the question's 'y', or `session_restore = auto`); what the
+    /// status line says about it.
+    fn restore_pending(&mut self) -> Option<String> {
+        let mut s = self.session.pending_restore.take()?;
+        let (total, skipped) = (s.total.max(s.captures.len()), s.skipped);
+        // session.json as the store copied a file with unreadable captures aside at the start.
+        let copied = session_settings(&self.storage.config).store == Store::Json
+            && s.origin == session::Origin::JsonFile;
+        let rows = std::mem::take(&mut s.rows);
+        let added = session::restore_into(&mut self.captures, &mut self.next_capture_id, s);
+        // Their rows in session.db: later changes update them, and a capture deleted from the
+        // list deletes its row.
+        if let Some(writer) = &mut self.session.writer {
+            writer.restored(&self.captures[self.captures.len() - added..], &rows);
+        }
+        // autobf: restored undecrypted PSA captures without a search result get one.
+        let ids: Vec<u32> = self.captures.iter().map(|c| c.id).collect();
+        self.auto_bf_listed(ids);
+        // Import files whose captures are already in the restored session are not offered again.
+        let import_dir = self.storage.import_dir().clone();
+        drop_restored_imports(&mut self.pending_fob_files, &self.captures, &import_dir);
+        if added > 0 {
+            self.selected_capture = Some(self.captures.len() - 1);
+        }
+        let mut msg = format!("Restored {added} capture{} from the last session", plural(added));
+        if added < total {
+            msg.push_str(&format!(" (newest {} of {}: max_captures)", added, total));
+        }
+        if skipped > 0 {
+            msg.push_str(&format!("; {} unreadable skipped", skipped));
+            if copied {
+                msg.push_str(" (copy in session.json.bak)");
             }
+        }
+        Some(msg)
+    }
+
+    /// 'n' at the restore prompt: start fresh.
+    fn decline_session_restore(&mut self) {
+        if let Some(message) = self.decline_pending() {
+            self.status_message = Some(message);
         }
         self.saved_fobs.announce_from(self.next_capture_id);
         self.input_mode = self.next_startup_mode();
+    }
+
+    /// Decline the pending session (the question's 'n', or `session_restore = never`,
+    /// [`session::decline`]); what the status line says about it. An error goes to the error line.
+    fn decline_pending(&mut self) -> Option<String> {
+        let s = self.session.pending_restore.take()?;
+        let paths = self.session.paths.as_ref()?;
+        match session::decline(paths, session_settings(&self.storage.config).store, s.origin) {
+            Ok(message) => Some(message.to_string()),
+            Err(e) => {
+                tracing::warn!("{e}");
+                self.last_error = Some(e);
+                None
+            }
+        }
     }
 
     /// Debounced autosave + writer error reporting.
@@ -323,6 +362,19 @@ impl Drop for App {
 mod tests {
     use super::*;
     use crate::capture::StoredLevelDuration;
+
+    #[test]
+    fn session_db_restores_without_asking_unless_configured() {
+        let mut config = Config::default();
+        assert_eq!(restore_mode(&config), SessionRestore::Ask, "session.json asks, as it always did");
+        config.session_db = true;
+        assert_eq!(restore_mode(&config), SessionRestore::Auto);
+        config.session_restore = Some(SessionRestore::Ask);
+        assert_eq!(restore_mode(&config), SessionRestore::Ask);
+        config.session_db = false;
+        config.session_restore = Some(SessionRestore::Never);
+        assert_eq!(restore_mode(&config), SessionRestore::Never);
+    }
 
     #[test]
     fn restored_import_files_are_not_offered_again() {

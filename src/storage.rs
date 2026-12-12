@@ -101,6 +101,9 @@ pub struct Config {
     pub session_db: bool,
     /// Captures `session.db` keeps (the newest; 0 = no limit).
     pub session_keep: usize,
+    /// What the start does with the saved captures; None: the store's default
+    /// ([`SessionRestore::default_for`]).
+    pub session_restore: Option<SessionRestore>,
 
     // [rtl433]
     /// Run rtl_433 on every unknown capture in the background, to hide the sensors among them
@@ -143,6 +146,7 @@ impl Config {
             session_autosave: true,
             session_db: false,
             session_keep: 10_000,
+            session_restore: None,
             rtl433_enabled: false,
             rtl433_program: PathBuf::from("rtl_433"),
         }
@@ -232,6 +236,13 @@ impl Config {
         };
         let session_db = r.bool("session", "session_db", defaults.session_db);
         let session_keep = r.uint("session", "session_keep", defaults.session_keep as u64) as usize;
+        let session_restore = r.get(
+            "session",
+            "session_restore",
+            defaults.session_restore,
+            |_| "the default (ask with session.json, auto with session.db)".to_string(),
+            |v| SessionRestore::parse(v).map(Some),
+        );
 
         let rtl433_enabled = r.bool("rtl433", "enabled", defaults.rtl433_enabled);
         let rtl433_program = r.text("rtl433", "program").map(|s| expand_tilde(&s)).unwrap_or(defaults.rtl433_program);
@@ -263,6 +274,7 @@ impl Config {
             session_autosave,
             session_db,
             session_keep,
+            session_restore,
             rtl433_enabled,
             rtl433_program,
         };
@@ -297,7 +309,7 @@ export_directory = {export_dir}
 import_directory = {import_dir}
 
 ; How many captures the saved session keeps (the newest ones; 0 = all). With
-; session_db = true, how many of them the start offers to restore. See [session] below.
+; session_db = true, how many of them the start restores. See [session] below.
 max_captures = {max_captures}
 
 ; List unknown (undecoded) signals too, to analyze (the a key) and for research (true), or only the
@@ -399,6 +411,12 @@ session_db = {session_db}
 ; (10000: about 35 MB).
 session_keep = {session_keep}
 
+; What the start does with the saved captures: ask (the restore question), auto (restore
+; the newest max_captures without asking) or never (start with an empty list; session.json
+; is then kept as session.json.bak, session.db keeps them). Not set: ask with session.json,
+; auto with session.db.
+{session_restore}
+
 [rtl433]
 ; Run rtl_433 (25.12 or newer; a separate program, https://github.com/merbanan/rtl_433) on every
 ; unknown capture, in the background, to find the weather sensors, tyre pressure sensors and
@@ -454,6 +472,10 @@ program = {rtl433_program}
             session_autosave = self.session_autosave,
             session_db = self.session_db,
             session_keep = self.session_keep,
+            session_restore = match self.session_restore {
+                Some(mode) => format!("session_restore = {}", mode.name()),
+                None => "; session_restore = ask".to_string(),
+            },
             rtl433_enabled = self.rtl433_enabled,
             rtl433_program = self.rtl433_program.to_string_lossy(),
         );
@@ -591,6 +613,46 @@ impl RadioSection {
     }
 }
 
+/// What the start does with a saved session (`[session] session_restore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRestore {
+    /// "Restore N captures from your last session? (y/n)".
+    Ask,
+    /// Restore the newest `max_captures` without asking.
+    Auto,
+    /// Start with an empty list, as 'n' at the question does.
+    Never,
+}
+
+impl SessionRestore {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            "never" => Ok(Self::Never),
+            _ => Err("is not ask, auto or never".to_string()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Never => "never",
+        }
+    }
+
+    /// Without `session_restore`: ask with session.json, as KAT always did; restore without asking
+    /// with session.db, which keeps every capture anyway (declining only hides them).
+    pub fn default_for(session_db: bool) -> Self {
+        if session_db {
+            Self::Auto
+        } else {
+            Self::Ask
+        }
+    }
+}
+
 /// The settings KAT reads, per section (`session_autosave` is also read under `[general]`).
 const KNOWN_KEYS: &[(&str, &[&str])] = &[
     (
@@ -626,7 +688,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("export", &["default_format", "include_raw_pairs"]),
-    ("session", &["session_autosave", "session_db", "session_keep"]),
+    ("session", &["session_autosave", "session_db", "session_keep", "session_restore"]),
     ("rtl433", &["enabled", "program"]),
 ];
 
@@ -1221,6 +1283,25 @@ mod config_warning_tests {
         let (cfg, warnings) = parse("[radio]\ntx_amp = maybe\n[general]\nsession_autosave = no\n");
         assert!(cfg.tx_amp && !cfg.session_autosave, "[general] session_autosave still counts");
         assert_eq!(warnings, ["config.ini: tx_amp = maybe is not true/false (or yes/no, on/off, 1/0); using true"]);
+    }
+
+    /// `session_restore` takes ask, auto or never; without it the store decides.
+    #[test]
+    fn session_restore_takes_ask_auto_or_never() {
+        for (word, want) in [("ask", SessionRestore::Ask), ("Auto", SessionRestore::Auto), ("NEVER", SessionRestore::Never)] {
+            let (cfg, warnings) = parse(&format!("[session]\nsession_restore = {word}\n"));
+            assert_eq!(cfg.session_restore, Some(want), "{word}");
+            assert!(warnings.is_empty(), "{word}: {warnings:?}");
+        }
+        let (cfg, warnings) = parse("[session]\nsession_restore = sometimes\n");
+        assert_eq!(cfg.session_restore, None);
+        assert_eq!(
+            warnings,
+            ["config.ini: session_restore = sometimes is not ask, auto or never; using the default (ask with session.json, auto with session.db)"]
+        );
+        assert_eq!(parse("").0.session_restore, None);
+        assert_eq!(SessionRestore::default_for(false), SessionRestore::Ask);
+        assert_eq!(SessionRestore::default_for(true), SessionRestore::Auto);
     }
 
     /// `default_frequency` in MHz or Hz, within 300-928 MHz.

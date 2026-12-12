@@ -20,9 +20,11 @@ stores (config `[session] session_db`):
 | What | one JSON file | a SQLite database, one row per capture |
 | An autosave writes | the whole file | only the captures that are new or changed |
 | Keeps | the newest `max_captures` (default 100) | the newest `session_keep` (default 10000) |
-| The start offers | all of them | the newest `max_captures` |
+| The start | asks whether to restore them all | restores the newest `max_captures` without asking |
 | A capture of 1,500 pairs takes | about 47 KB | about 3 KB |
 | **n** at the restore prompt | moves the file to `session.json.bak` | leaves the captures in the database |
+
+Whether the start asks is up to `[session] session_restore` (see [Restoring](#restoring)).
 
 session.json is rewritten whole on every change: with 100 captures of 1,500 pairs that is about 5 MB
 per new capture. For long sessions, or to keep more than a few hundred captures, use session.db.
@@ -121,7 +123,18 @@ database with the next autosave; captures that were not restored are not touched
 
 ### Restoring
 
-If the saved session holds captures, KAT asks at startup:
+`[session] session_restore` says what the start does with the saved captures:
+
+- **`ask`** (the default with session.json): the restore prompt below.
+- **`auto`** (the default with session.db): KAT restores the newest `max_captures` without asking,
+  as **y** at the prompt does; the status line says "Restored N captures from the last session".
+  With session.db declining only hides the captures (they stay in the database), so the prompt
+  asked a question with one useful answer.
+- **`never`**: KAT starts with an empty list, as **n** at the prompt does: a session.json is kept as
+  `session.json.bak`, session.db keeps its captures.
+
+An unknown value keeps the store's default with a warning. With `ask`, if the saved session holds
+captures, KAT asks at startup:
 
 ```
 Restore 12 captures from your last session?
@@ -142,8 +155,8 @@ files keep UTC.
 - Other keys, **Esc** included, leave the prompt open: declining can move the file aside, so it takes
   the deliberate **n** (Esc used to count as "no").
 
-Order of the startup prompts: the "no HackRF or RTL-SDR" warning first, then the restore prompt,
-then the import prompt for files in the import folder. Restored captures keep their ids and imports
+Order of the startup prompts: the "no HackRF or RTL-SDR" warning first, then the restore prompt
+(with `session_restore = ask`), then the import prompt for files in the import folder. Restored captures keep their ids and imports
 are numbered after them. Import files whose captures are already in the restored session (same
 path relative to the import folder) are not offered again; if none are left, the import prompt
 is skipped.
@@ -208,7 +221,7 @@ restored).
 ```ini
 [general]
 ; How many captures the saved session keeps (the newest ones; 0 = all). With
-; session_db = true, how many of them the start offers to restore. See [session] below.
+; session_db = true, how many of them the start restores. See [session] below.
 max_captures = 100
 
 [session]
@@ -227,6 +240,12 @@ session_db = false
 ; limit). Older ones are deleted as new ones are saved. A capture takes about 3 KB
 ; (10000: about 35 MB).
 session_keep = 10000
+
+; What the start does with the saved captures: ask (the restore question), auto (restore
+; the newest max_captures without asking) or never (start with an empty list; session.json
+; is then kept as session.json.bak, session.db keeps them). Not set: ask with session.json,
+; auto with session.db.
+; session_restore = ask
 ```
 
 `session_autosave` defaults to `true` (also when the key is missing, as in a `config.ini` written by

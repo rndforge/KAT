@@ -23,12 +23,16 @@ All notable changes to KAT are documented here.
   (`[session] session_db = true`; the default is still `session.json`). An autosave writes only
   the captures that are new or changed, instead of rewriting `session.json` whole (about 5 MB per
   new capture with 100 captures), and a capture takes about 3 KB instead of 47. The database keeps
-  the newest `session_keep` captures (new key, default 10000, 0 = no limit), and `max_captures`
-  says how many of them the start offers to restore. Declining the restore leaves the captures in
-  the database. Switching keeps the captures: with `session_db = true` a `session.json` is moved
+  the newest `session_keep` captures (new key, default 10000, 0 = no limit), and the start
+  restores the newest `max_captures` of them without asking (declining only hid them; see
+  `session_restore`). Switching keeps the captures: with `session_db = true` a `session.json` is moved
   into the database at the start (and kept as `session.json.migrated`), with `false` and no
   `session.json` the start offers the database's captures once. `:clear` deletes the files of both.
   New dependency: `rusqlite` (SQLite is compiled into KAT). ([docs/session.md](docs/session.md))
+- **`[session] session_restore = ask | auto | never` says what the start does with the saved
+  session**: ask (the restore prompt), restore without asking, or start empty (as `n` at the
+  prompt). Not set, KAT asks with `session.json`, as before, and restores without asking with
+  `session.db`. ([docs/session.md](docs/session.md#restoring))
 
 ## [1.60.1] - 2026-12-17
 
