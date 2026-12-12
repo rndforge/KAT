@@ -214,19 +214,13 @@ fn render_confirm_quit_prompt(frame: &mut Frame, app: &App) {
     render_prompt(frame, "Quit", Color::Yellow, lines);
 }
 
-/// `:delete all` confirmation.
+/// `:delete all` confirmation; with session.db it names the saved captures not in the list too.
 fn render_confirm_delete_all_prompt(frame: &mut Frame, app: &App) {
-    let n = app.captures.len();
+    let (question, hint) = delete_all_question(app.captures.len(), app.unlisted_count());
     let lines = vec![
         Line::from(""),
-        Line::from(Span::styled(
-            format!("Delete all {} capture{}?", n, if n == 1 { "" } else { "s" }),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "u in the list brings them back. Exported files are kept.",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(Span::styled(question, Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
         Line::from(""),
         Line::from(Span::styled(
             "(y/n)",
@@ -234,6 +228,24 @@ fn render_confirm_delete_all_prompt(frame: &mut Frame, app: &App) {
         )),
     ];
     render_prompt(frame, "Delete all", Color::Red, lines);
+}
+
+/// `:delete all`'s question and hint, for `listed` captures in the list and `unlisted` ones in
+/// session.db outside it (not offered at the start, or declined; they cannot be brought back).
+fn delete_all_question(listed: usize, unlisted: usize) -> (String, String) {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    const KEPT: &str = "Exported files are kept.";
+    match (listed, unlisted) {
+        (n, 0) => (format!("Delete all {n} capture{}?", s(n)), format!("u in the list brings them back. {KEPT}")),
+        (0, m) => (
+            format!("Delete the {m} capture{} of session.db?", s(m)),
+            format!("They are not in the list, and u cannot bring them back. {KEPT}"),
+        ),
+        (n, m) => (
+            format!("Delete all {n} capture{} and {m} more in session.db?", s(n)),
+            format!("u brings back the list's {n}, not the {m} more. {KEPT}"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +263,15 @@ mod tests {
         assert_eq!(wrapped_rows(&Line::from("abcdefghij"), 4), 3, "a word wider than the box");
         // Wide characters take two columns each: 6 + 1 + 6 columns do not fit 8.
         assert_eq!(wrapped_rows(&Line::from("日本語 日本語"), 8), 2);
+    }
+
+    #[test]
+    fn delete_all_names_the_captures_of_session_db_outside_the_list() {
+        let question = |listed, unlisted| delete_all_question(listed, unlisted).0;
+        assert_eq!(question(1, 0), "Delete all 1 capture?");
+        assert_eq!(question(100, 16), "Delete all 100 captures and 16 more in session.db?");
+        assert_eq!(question(0, 1), "Delete the 1 capture of session.db?");
+        assert!(delete_all_question(100, 16).1.starts_with("u brings back the list's 100, not the 16 more."));
+        assert!(delete_all_question(0, 2).1.contains("u cannot bring them back"));
     }
 }
