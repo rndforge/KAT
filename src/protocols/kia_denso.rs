@@ -26,7 +26,7 @@
 //! | 0..18 | Lead | 9 ones and `0010011010` (`0x7FC9A`), the same on all three fobs |
 //! | 19..47 | Fob | 29 bits, constant per fob (`19AC9D77`, `17B74E67`; bit 19 is 0 on the e-Niro's) |
 //! | 48 | 1 | in every frame seen |
-//! | 49..56 | Button | `1F`, `0F`, `13`, `07` on the e-Niro's four buttons (which is which is not known); `1F` in every press of the other two |
+//! | 49..56 | Button | `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist on the e-Niro's four buttons (the user named them, 2026-12-12); `1F` in every press of the other two |
 //! | 57 | 0 | in every frame seen |
 //! | 58..110 | Code | changes with every press |
 //! | 111 | 0 | in every frame seen |
@@ -35,7 +35,7 @@
 //! and the same 112 bits again right behind them. A press of which only one whole copy was caught
 //! is not read. Either polarity of the two tones is read.
 //!
-//! **Fields**: `serial` = the 29 fob bits, `button` = bits 49..56 (shown as `Btn 0x1F` …),
+//! **Fields**: `serial` = the 29 fob bits, `button` = bits 49..56 (named by [buttons]),
 //! `data` = frame bits 48..111, `extra` = frame bits 0..47, `data_count_bit` = 112, no counter.
 
 use super::burst::{self, BurstReader};
@@ -57,10 +57,18 @@ pub(super) const INFO: ProtocolInfo = ProtocolInfo {
     presets: &[&FM476],
 };
 
-/// Button labels: the code as a number ("Btn 0x1F"). The e-Niro's key sends four codes; which
-/// button sends which is not known yet.
+/// Button labels, as the user named the e-Niro (SG2) key's four buttons. A code no key seen sends
+/// (the FCC filings list panic, remote start, forward and backward on other Denso fobs) is shown as
+/// a number ("Btn 0xB").
 fn buttons(_name: &str, code: u8) -> Option<&'static str> {
-    Some(super::gate_buttons::hex_label(code))
+    match code {
+        0x1F => Some("Lock"),
+        0x0F => Some("Unlock"),
+        0x07 => Some("Trunk"),
+        // Remote parking: the car drives itself in or out of a space.
+        0x13 => Some("Park assist"),
+        _ => Some(super::gate_buttons::hex_label(code)),
+    }
 }
 
 const NAME: &str = "Kia Denso";
@@ -220,7 +228,8 @@ mod tests {
             assert_eq!(got.len(), 1, "{button:#X}: {got:?}");
             assert_eq!((got[0].serial, got[0].button), (Some(0x0C3_5A71), Some(button)), "{button:#X}");
         }
-        assert_eq!(crate::protocols::native_button_name(NAME, 0x13), Some("Btn 0x13"));
+        let named = [0x1F, 0x0F, 0x07, 0x13, 0x0B].map(|code| crate::protocols::native_button_name(NAME, code));
+        assert_eq!(named, [Some("Lock"), Some("Unlock"), Some("Trunk"), Some("Park assist"), Some("Btn 0xB")]);
     }
 
     #[test]

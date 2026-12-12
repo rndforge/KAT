@@ -9,8 +9,8 @@ All notable changes to KAT are documented here.
 - **Kia Denso reads the Kia e-Niro (SG2) key and the button of every Denso key.** The lead it
   checked held one bit of the fob, which is 0 on the e-Niro's key, so its presses were listed as
   unknown signals. The serial now has that bit (29 bits: the EV6 recording's `9AC9D77` is
-  `19AC9D77`), and the button byte is shown as `Btn 0x1F` and so on until it is known which button
-  sends which code ([docs/kia_denso.md](docs/kia_denso.md)).
+  `19AC9D77`), and the buttons are named: `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist
+  (another code is shown as a number, `Btn 0xB`) ([docs/kia_denso.md](docs/kia_denso.md)).
 
 ## [1.60.1] - 2026-12-17
 
