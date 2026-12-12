@@ -165,7 +165,7 @@ pub fn load_jlr_keys(config_dir: &std::path::Path) -> Option<String> {
 }
 
 /// Open a vehicle-secret key file for appending with owner-only (`0600`) permissions on Unix,
-/// tightening an existing file's mode as well (matching `session.rs`).
+/// tightening an existing file's mode as well (matching `session/db.rs`).
 fn open_key_file_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);

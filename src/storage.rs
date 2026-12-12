@@ -7,15 +7,17 @@
 //! ~/.config/KAT/
 //!   config.ini          — User configuration
 //!   kat.log             — Log of the last run
-//!   session.db          — Autosaved captures (SQLite, 0600; see crate::session)
+//!   session.json        — Autosaved captures (0600; see crate::session)
+//!   session.db          — The same with `[session] session_db = true` (SQLite, 0600)
 //!   keeloq_mfcodes_user — The user's KeeLoq manufacturer keys (see crate::keystore)
 //!   nice_flor_s.bin, alutech_at_4n.bin — Optional tables for those protocols
 //!   exports/            — Exported .fob / .sub files (save location)
 //!   import/             — Scanned at startup for .fob / .sub to import
 //! ```
 //!
-//! Captures are autosaved to `session.db` (config `session_autosave`, default on) and offered
-//! for restore at the next start; exported signals (.fob / .sub) persist independently.
+//! Captures are autosaved to `session.json`, or to `session.db` (config `session_autosave`, default
+//! on; `session_db`, default off) and offered for restore at the next start; exported signals
+//! (.fob / .sub) persist independently.
 //!
 //! `config.ini` is read leniently: a value KAT cannot use (or has to fit to the radio's range),
 //! an unknown key, or an export/import folder that cannot be created becomes a line in
@@ -38,7 +40,8 @@ pub struct Config {
     pub export_directory: PathBuf,
     /// Directory scanned at startup for .fob and .sub files to import (separate from export)
     pub import_directory: PathBuf,
-    /// Captures the start offers to restore from the saved session (the newest; 0 = all)
+    /// Captures session.json keeps, and the start offers to restore from session.db (the newest;
+    /// 0 = all)
     pub max_captures: usize,
     /// Unknown (undecoded) signals are listed too; off: only decoded ones (key `show_unknown_signals`,
     /// formerly `research_mode`).
@@ -92,8 +95,10 @@ pub struct Config {
     /// Include raw level/duration pairs in exports
     pub include_raw_pairs: bool,
     // [session]
-    /// Autosave all captures to `session.db` and offer to restore them at the next start.
+    /// Autosave all captures and offer to restore them at the next start.
     pub session_autosave: bool,
+    /// Save them in `session.db` (SQLite, one row per capture) instead of `session.json`.
+    pub session_db: bool,
     /// Captures `session.db` keeps (the newest; 0 = no limit).
     pub session_keep: usize,
 
@@ -136,6 +141,7 @@ impl Config {
             default_export_format: "fob".to_string(),
             include_raw_pairs: true,
             session_autosave: true,
+            session_db: false,
             session_keep: 10_000,
             rtl433_enabled: false,
             rtl433_program: PathBuf::from("rtl_433"),
@@ -224,6 +230,7 @@ impl Config {
         } else {
             r.bool("general", "session_autosave", defaults.session_autosave)
         };
+        let session_db = r.bool("session", "session_db", defaults.session_db);
         let session_keep = r.uint("session", "session_keep", defaults.session_keep as u64) as usize;
 
         let rtl433_enabled = r.bool("rtl433", "enabled", defaults.rtl433_enabled);
@@ -254,6 +261,7 @@ impl Config {
             default_export_format,
             include_raw_pairs,
             session_autosave,
+            session_db,
             session_keep,
             rtl433_enabled,
             rtl433_program,
@@ -288,8 +296,8 @@ export_directory = {export_dir}
 ; Supports ~ for home directory.
 import_directory = {import_dir}
 
-; How many captures the start offers to restore from the saved session (the newest
-; ones; 0 = all). See [session] below.
+; How many captures the saved session keeps (the newest ones; 0 = all). With
+; session_db = true, how many of them the start offers to restore. See [session] below.
 max_captures = {max_captures}
 
 ; List unknown (undecoded) signals too, to analyze (the a key) and for research (true), or only the
@@ -375,14 +383,20 @@ default_format = {export_fmt}
 include_raw_pairs = {raw_pairs}
 
 [session]
-; Autosave every capture (raw pairs and metadata included) to session.db in this
-; directory and offer to restore the newest max_captures of them at the next start. The
-; file holds rolling codes: it is written with owner-only permissions (0600). :clear
-; deletes it.
+; Autosave every capture (raw pairs and metadata included) in this directory and offer
+; to restore the newest max_captures of them at the next start. The saved session holds
+; rolling codes: it is written with owner-only permissions (0600). :clear deletes it.
 session_autosave = {session_autosave}
 
-; How many captures session.db keeps: the newest ones (0 = no limit). Older ones are
-; deleted as new ones are saved. A capture takes about 3 KB (10000: about 35 MB).
+; Where: false = session.json, one file holding the newest max_captures, rewritten whole
+; on every change. true = session.db, a SQLite database with one row per capture that
+; keeps the newest session_keep. Switching keeps the captures: true moves session.json
+; into session.db; false offers session.db's captures while there is no session.json.
+session_db = {session_db}
+
+; With session_db = true: how many captures session.db keeps, the newest ones (0 = no
+; limit). Older ones are deleted as new ones are saved. A capture takes about 3 KB
+; (10000: about 35 MB).
 session_keep = {session_keep}
 
 [rtl433]
@@ -438,6 +452,7 @@ program = {rtl433_program}
             export_fmt = self.default_export_format,
             raw_pairs = self.include_raw_pairs,
             session_autosave = self.session_autosave,
+            session_db = self.session_db,
             session_keep = self.session_keep,
             rtl433_enabled = self.rtl433_enabled,
             rtl433_program = self.rtl433_program.to_string_lossy(),
@@ -611,7 +626,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("export", &["default_format", "include_raw_pairs"]),
-    ("session", &["session_autosave", "session_keep"]),
+    ("session", &["session_autosave", "session_db", "session_keep"]),
     ("rtl433", &["enabled", "program"]),
 ];
 
@@ -836,7 +851,8 @@ pub fn resolve_config_dir() -> Option<PathBuf> {
 ///   exports/
 /// ```
 ///
-/// Captures live in memory and are autosaved to `session.db` (see [crate::session]).
+/// Captures live in memory and are autosaved to `session.json` or `session.db` (see
+/// [crate::session]).
 pub struct Storage {
     /// Base config directory (~/.config/KAT)
     config_dir: PathBuf,
