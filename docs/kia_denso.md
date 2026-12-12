@@ -48,15 +48,16 @@ e-Niro (SG2) is a European car; no FCC filing has been matched to its key.
 | 0..18 | Lead | 9 ones and `0010011010` (`0x7FC9A`), the same on all three fobs |
 | 19..47 | Fob | 29 bits, constant per fob (`19AC9D77`, `17B74E67`); bit 19 is 0 on the e-Niro's key, so it is the fob's, not the lead's |
 | 48 | `1` | in every frame seen |
-| 49..56 | Button | `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist on the e-Niro's four buttons; `1F` in every press of the other two recordings |
+| 49..56 | Button | `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist, and for parking `01` Forward, `1E` Backward, `0E` Release on the e-Niro's key; `1F` in every press of the other two recordings |
 | 57 | `0` | in every frame seen |
 | 58..110 | Code | changes with every press |
 | 111 | `0` | in every frame seen |
 
-The owner of the e-Niro key named its buttons: `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist (remote
-parking). KAT shows these names for every Denso key; a code no key seen sends (the filings list panic, remote start,
-forward and backward on other fobs) is shown as a number (`Btn 0xB`). Only bits 52..54 differ between the four
-codes; the byte is the button field as far as the frames show.
+The owner of the e-Niro key named its codes: `1F` Lock, `0F` Unlock, `07` Trunk, `13` Park assist (remote parking);
+while parking, `01` Forward and `1E` Backward as long as the button is held, and `0E` Release when it is let go.
+KAT shows these names for every Denso key; a code no key seen sends (the filings list panic and remote start on
+other fobs) is shown as a number (`Btn 0xB`). Only bits 52..56 differ between the seven codes, bits 49..51 are 0 in
+all of them; the byte is the button field as far as the frames show.
 
 ## Decoder
 
