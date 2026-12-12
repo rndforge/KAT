@@ -119,11 +119,18 @@ pub struct Device {
 }
 
 /// The device that sent `message`, when it counts for [SightingLog]: its model is filterable and
-/// it has a real id (a number other than 0, or a text with a digit other than 0).
+/// it has a real id ([identity]).
 pub fn device(message: &Message) -> Option<Device> {
     if !filterable(&message.model) {
         return None;
     }
+    identity(message)
+}
+
+/// The device that sent `message`, whatever its class, when it has a real id: a number other
+/// than 0, or a text with a digit other than 0. A message without one (noise and foreign signals
+/// a decoder labels often have none, or id 0) names no device.
+pub fn identity(message: &Message) -> Option<Device> {
     let id = message.fields.get("id")?;
     let real = match id {
         Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),

@@ -112,6 +112,9 @@ pub struct Config {
     pub rtl433_enabled: bool,
     /// The rtl_433 program (`program`): a name looked up in PATH, or a path.
     pub rtl433_program: PathBuf,
+    /// Keep one capture per device rtl_433 decodes, the first (`one_per_device`): later ones are
+    /// dropped from the list and not saved.
+    pub rtl433_one_per_device: bool,
 }
 
 impl Config {
@@ -149,6 +152,7 @@ impl Config {
             session_restore: None,
             rtl433_enabled: false,
             rtl433_program: PathBuf::from("rtl_433"),
+            rtl433_one_per_device: false,
         }
     }
 
@@ -246,6 +250,7 @@ impl Config {
 
         let rtl433_enabled = r.bool("rtl433", "enabled", defaults.rtl433_enabled);
         let rtl433_program = r.text("rtl433", "program").map(|s| expand_tilde(&s)).unwrap_or(defaults.rtl433_program);
+        let rtl433_one_per_device = r.bool("rtl433", "one_per_device", defaults.rtl433_one_per_device);
 
         let config = Self {
             export_directory,
@@ -277,6 +282,7 @@ impl Config {
             session_restore,
             rtl433_enabled,
             rtl433_program,
+            rtl433_one_per_device,
         };
         (config, r.warnings)
     }
@@ -422,13 +428,18 @@ session_keep = {session_keep}
 ; unknown capture, in the background. A signal it decodes is listed with the protocol rtl_433;
 ; the detail panel says what it is. The weather sensors, tyre pressure sensors and meters among
 ; them are hidden from the list when rtl_433 decodes the same message from one twice, or a device
-; it decoded from two earlier captures in the last 10 minutes. What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT
-; does not know, is never hidden, and nothing is deleted: :rtl433 show lists the sensors,
-; :rtl433 hide hides them again.
+; it decoded from two earlier captures in the last 10 minutes. What rtl_433 decodes as a remote,
+; keyfob or alarm system device, or as a model KAT does not know, is never hidden. Hiding deletes
+; nothing: :rtl433 show lists the sensors, :rtl433 hide hides them again.
 enabled = {rtl433_enabled}
 
 ; The rtl_433 program: a name looked up in PATH, or its path (~ for the home directory).
 program = {rtl433_program}
+
+; Keep one capture per device rtl_433 decodes (its model, id and channel), the first: a later
+; capture of a device already in the list or in the saved session is dropped from the list and
+; not saved. A message without an id (or with id 0) names no device; its capture is kept.
+one_per_device = {rtl433_one_per_device}
 {radio_sections}"#,
             path = path.display(),
             export_dir = export_str,
@@ -478,6 +489,7 @@ program = {rtl433_program}
             },
             rtl433_enabled = self.rtl433_enabled,
             rtl433_program = self.rtl433_program.to_string_lossy(),
+            rtl433_one_per_device = self.rtl433_one_per_device,
         );
 
         fs::write(path, content)
@@ -689,7 +701,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     ("export", &["default_format", "include_raw_pairs"]),
     ("session", &["session_autosave", "session_db", "session_keep", "session_restore"]),
-    ("rtl433", &["enabled", "program"]),
+    ("rtl433", &["enabled", "one_per_device", "program"]),
 ];
 
 /// Receive frequencies `default_frequency` may name: the range `:freq` accepts.
@@ -1120,10 +1132,11 @@ mod config_warning_tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!cfg.rtl433_enabled);
         assert_eq!(cfg.rtl433_program, PathBuf::from("rtl_433"));
+        assert!(!cfg.rtl433_one_per_device, "every capture is kept unless asked");
 
-        let (cfg, warnings) = parse("[rtl433]\nenabled = on\nprogram = /opt/rtl 433/bin/rtl_433\n");
+        let (cfg, warnings) = parse("[rtl433]\nenabled = on\nprogram = /opt/rtl 433/bin/rtl_433\none_per_device = yes\n");
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(cfg.rtl433_enabled);
+        assert!(cfg.rtl433_enabled && cfg.rtl433_one_per_device);
         assert_eq!(cfg.rtl433_program, PathBuf::from("/opt/rtl 433/bin/rtl_433"));
 
         let dir = std::env::temp_dir().join(format!("kat_cfg_rtl433_{}", std::process::id()));
@@ -1135,6 +1148,7 @@ mod config_warning_tests {
         let (back, warnings) = Config::parse_ini(&text, &dir);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!((back.rtl433_enabled, back.rtl433_program), (true, PathBuf::from("/opt/rtl 433/bin/rtl_433")));
+        assert!(back.rtl433_one_per_device);
 
         let (_, warnings) = parse("[rtl433]\nenable = on\n");
         assert_eq!(warnings, ["config.ini: [rtl433] enable is not a KAT setting; ignored"]);

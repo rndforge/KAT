@@ -269,7 +269,7 @@ fn list_summary(what: &str, sent: usize, sel: &IdSelection, failed: &[(u32, Stri
 /// Remove the items `gone` picks from `list`; returns them with their positions, and the selection
 /// afterwards: the same item when it stays (deleting #2 with #5 selected used to move the
 /// selection to #6), else the next remaining one, else the last.
-fn remove_where<T>(
+pub(super) fn remove_where<T>(
     list: &mut Vec<T>,
     gone: impl Fn(&T) -> bool,
     selected: Option<usize>,
