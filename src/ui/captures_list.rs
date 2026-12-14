@@ -518,7 +518,7 @@ fn emulation_banner(code: &str) -> &'static str {
 }
 
 /// A message rtl_433 decoded, by its model and what tells its device from others of the model:
-/// "Nexus-TH id 185 ch 1".
+/// "Nexus-TH id 185 ch 1", and "(inverted)" when it was decoded from the inverted pulses.
 fn rtl433_device(message: &Message) -> String {
     let mut text = message.model.clone();
     for (key, short) in [("id", "id"), ("channel", "ch")] {
@@ -527,6 +527,9 @@ fn rtl433_device(message: &Message) -> String {
             Some(v) => text.push_str(&format!(" {short} {v}")),
             None => {}
         }
+    }
+    if message.inverted {
+        text.push_str(" (inverted)");
     }
     text
 }
@@ -1027,7 +1030,7 @@ mod tests {
     fn the_rtl433_row_says_what_was_decoded_and_why_it_is_a_sensor_or_not() {
         let message = |model: &str, fields: serde_json::Value| {
             let serde_json::Value::Object(fields) = fields else { unreachable!("a JSON object") };
-            Message { protocol: 1, model: model.to_string(), fields }
+            Message { protocol: 1, model: model.to_string(), fields, inverted: false }
         };
         let nexus = message("Nexus-TH", serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}));
         let outcome = |messages: Vec<Message>, hidden| Rtl433Outcome { messages, hidden };
@@ -1060,8 +1063,12 @@ mod tests {
             "rtl_433: Interlogix-Security id 830808 — alarm system device | Sensor: no: an alarm system device"
         );
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![nexus, interlogix], None), Some(3.2))),
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), interlogix], None), Some(3.2))),
             "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: not confirmed (once, not repeated)"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![Message { inverted: true, ..nexus }], None), Some(3.2))),
+            "rtl_433: Nexus-TH id 185 ch 1 (inverted) — sensor | Sensor: not confirmed (once, not repeated)"
         );
     }
 
@@ -1071,7 +1078,7 @@ mod tests {
     fn a_sensor_row_is_dimmed() {
         use ratatui::{backend::TestBackend, Terminal};
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185}) else { unreachable!("a JSON object") };
-        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone() };
+        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone(), inverted: false };
         // The colour the Time column's text is drawn in.
         let colour = |capture: &Capture| {
             let cell = table_cell(Col::Time, &row_text(capture, false), capture, 12);

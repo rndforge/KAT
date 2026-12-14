@@ -81,6 +81,9 @@ pub struct Message {
     pub model: String,
     /// The message's other fields as rtl_433 printed them (id, channel, readings, `mic`, ...).
     pub fields: Map<String, Value>,
+    /// Decoded from the capture's pulses with their levels swapped ([super::ook::to_ook_inverted]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverted: bool,
 }
 
 /// An rtl_433 program that passed [Rtl433::open]'s checks.
@@ -188,7 +191,7 @@ fn parse_message(line: &str) -> Result<Message> {
         .and_then(|p| p.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .with_context(|| format!("rtl_433 printed a message without its protocol number: {line}"))?;
-    Ok(Message { protocol, model, fields })
+    Ok(Message { protocol, model, fields, inverted: false })
 }
 
 /// What a finished run printed.

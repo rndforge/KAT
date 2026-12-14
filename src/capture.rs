@@ -788,7 +788,7 @@ mod tests {
         use crate::classify::rules::Verdict;
         let message = |model: &str| {
             let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else { unreachable!("a JSON object") };
-            crate::classify::rtl433::Message { protocol: 1, model: model.to_string(), fields }
+            crate::classify::rtl433::Message { protocol: 1, model: model.to_string(), fields, inverted: false }
         };
         let outcome = |models: &[&str], hidden| Some(Rtl433Outcome { messages: models.iter().map(|m| message(m)).collect(), hidden });
         let mark = |c: &Capture| (c.display_protocol_name().to_string(), c.status_label(), c.unconfirmed_sensor());

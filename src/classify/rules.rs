@@ -142,14 +142,16 @@ fn filterable(model: &str) -> bool {
     class_of(model).is_some_and(DeviceClass::is_filterable)
 }
 
-/// Whether two messages are the same but for their [PER_REPEAT_FIELDS].
+/// Whether two messages are the same but for their [PER_REPEAT_FIELDS], and from the same pulses
+/// (both from the capture's, or both from its inverted ones, [Message::inverted]): one
+/// transmission decoded both ways is not sent twice.
 fn same_message(a: &Message, b: &Message) -> bool {
     let fields = |m: &Message| {
         let mut f = m.fields.clone();
         f.retain(|key, _| !PER_REPEAT_FIELDS.contains(&key.as_str()));
         f
     };
-    a.protocol == b.protocol && a.model == b.model && fields(a) == fields(b)
+    a.protocol == b.protocol && a.model == b.model && a.inverted == b.inverted && fields(a) == fields(b)
 }
 
 /// A device, by the fields that tell it from the others of its model. Values are kept as the
@@ -296,7 +298,7 @@ mod tests {
     /// A message as rtl_433 prints it, protocol 1 (the rules never look at the number alone).
     fn message(model: &str, fields: Value) -> Message {
         let Value::Object(fields) = fields else { panic!("fields must be a JSON object") };
-        Message { protocol: 1, model: model.to_string(), fields }
+        Message { protocol: 1, model: model.to_string(), fields, inverted: false }
     }
 
     fn nexus(id: u64, temperature_c: f64) -> Message {
@@ -351,6 +353,13 @@ mod tests {
     fn messages_that_differ_in_a_field_are_not_repeated() {
         assert_eq!(repeated_message(&[nexus(185, 3.5), nexus(185, 3.6)]), None);
         assert_eq!(repeated_message(&[nexus(185, 3.5), nexus(186, 3.5)]), None);
+    }
+
+    #[test]
+    fn a_message_decoded_from_the_pulses_and_from_their_inversion_is_not_repeated() {
+        let inverted = Message { inverted: true, ..nexus(185, 3.5) };
+        assert_eq!(repeated_message(&[nexus(185, 3.5), inverted.clone()]), None);
+        assert_eq!(repeated_message(&[nexus(185, 3.5), inverted.clone(), inverted]), Some(1));
     }
 
     #[test]

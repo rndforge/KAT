@@ -72,6 +72,22 @@ pub fn to_ook(pairs: &[StoredLevelDuration], freq_hz: u32) -> String {
     text
 }
 
+/// The pairs with their levels swapped, as rtl_433 pulse data ([to_ook]): its gaps become the
+/// pulses. A weak OOK signal can reach KAT's AM path with pulse and gap swapped; in a night of live
+/// data at 433.92 MHz, rtl_433 decoded 75 of the 200 Acurite-606TX captures only so. Only the part
+/// from the first pulse to the last is swapped, since the idle around it would become pulses; the
+/// first pulse then is the gap before the first new one, which pulse data does not keep. No gap
+/// between two pulses gives empty text.
+pub fn to_ook_inverted(pairs: &[StoredLevelDuration], freq_hz: u32) -> String {
+    let pulse = |p: &StoredLevelDuration| p.level && p.duration_us > 0;
+    let (Some(first), Some(last)) = (pairs.iter().position(pulse), pairs.iter().rposition(pulse)) else {
+        return String::new();
+    };
+    let swapped: Vec<StoredLevelDuration> =
+        pairs[first..=last].iter().map(|p| StoredLevelDuration { level: !p.level, duration_us: p.duration_us }).collect();
+    to_ook(&swapped, freq_hz)
+}
+
 /// The pairs cut into packages by rtl_433's live-detector rules.
 fn packages(pairs: &[StoredLevelDuration]) -> Vec<Vec<PulseGap>> {
     let mut packages = Vec::new();
@@ -241,5 +257,20 @@ mod tests {
     fn no_pulse_gives_empty_text() {
         assert_eq!(to_ook(&[], FREQ_HZ), "");
         assert_eq!(to_ook(&pairs(&[-5000, -3000]), FREQ_HZ), "");
+    }
+
+    /// The gaps between the first and the last pulse become the pulses; the idle around them is
+    /// left out, and the last new pulse ends its package at the limit.
+    #[test]
+    fn inverted_pulse_data_swaps_the_levels_between_the_first_and_the_last_pulse() {
+        let p = pairs(&[-10_000, 500, -2000, 500, -4000, 500, -20_000]);
+        assert_eq!(to_ook_inverted(&p, FREQ_HZ), block("2000 500\n4000 40000\n"));
+    }
+
+    #[test]
+    fn no_gap_between_two_pulses_gives_empty_inverted_text() {
+        assert_eq!(to_ook_inverted(&[], FREQ_HZ), "");
+        assert_eq!(to_ook_inverted(&pairs(&[-5000, -3000]), FREQ_HZ), "");
+        assert_eq!(to_ook_inverted(&pairs(&[-5000, 700, -3000]), FREQ_HZ), "", "one pulse");
     }
 }

@@ -647,7 +647,7 @@ mod tests {
     fn a_sensor_no_rule_confirmed_stays_in_the_list() {
         let mut list = list();
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else { unreachable!("a JSON object") };
-        let nexus = crate::classify::rtl433::Message { protocol: 1, model: "Nexus-TH".to_string(), fields };
+        let nexus = crate::classify::rtl433::Message { protocol: 1, model: "Nexus-TH".to_string(), fields, inverted: false };
         list[3].rtl433 = Some(crate::capture::Rtl433Outcome { messages: vec![nexus], hidden: None });
         assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(visible(&list, "proto:rtl_433", Sort::default(), true), vec![3]);
