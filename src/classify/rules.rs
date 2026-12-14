@@ -532,8 +532,8 @@ mod tests {
     #[test]
     fn labels_on_noise_alone_are_no_sensor() {
         let f007th = message("Ambientweather-F007TH", json!({"id": 212, "channel": 1}));
-        assert!(!only_sensors(&[f007th.clone()], WEAK));
-        assert!(only_sensors(&[f007th.clone()], STRONG));
+        assert!(!only_sensors(std::slice::from_ref(&f007th), WEAK));
+        assert!(only_sensors(std::slice::from_ref(&f007th), STRONG));
         assert!(!only_sensors(&[interlogix("830808")], WEAK));
         assert!(only_sensors(&[nexus(185, 3.5), interlogix("830808")], WEAK));
         assert!(!only_sensors(&[nexus(185, 3.5), interlogix("830808")], STRONG));
