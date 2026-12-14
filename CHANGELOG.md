@@ -29,6 +29,10 @@ All notable changes to KAT are documented here.
   also labels noise (Interlogix-Security, Ambientweather-F007TH, Acurite-986 and others) from a
   signal weaker than 5 dB is taken for a label on noise: it confirms no device and keeps no sensor
   in view, and the detail panel says `likely noise`.
+  rtl_433 also gets each capture's pulses inverted (pulse and gap swapped), as a weak sensor's
+  signal can reach KAT's AM path: in a night of unknown captures that let rtl_433 decode 75 more
+  of 200 Acurite-606TX transmissions and 24 more of 394 Nexus-TH ones. The detail panel marks
+  those messages `(inverted)`.
 - **The session can be saved in `session.db`, a SQLite database that keeps far more captures**
   (`[session] session_db = true`; the default is still `session.json`). An autosave writes only
   the captures that are new or changed, instead of rewriting `session.json` whole (about 5 MB per

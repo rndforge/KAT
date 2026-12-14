@@ -25,7 +25,7 @@ use super::App;
 use crate::capture::{Capture, CaptureStatus, Rtl433Outcome};
 use crate::classify::job::{Classifier, Event};
 use crate::classify::mapping::{class_of, TABLE_VERSION};
-use crate::classify::ook::to_ook;
+use crate::classify::ook::{to_ook, to_ook_inverted};
 use crate::classify::rtl433::Version;
 use crate::classify::rtl433::Message;
 use crate::classify::rules::{identity, may_hide_copy, Confirmations, Device, Verdict};
@@ -411,7 +411,8 @@ impl Rtl433State {
                 // A key file's capture: no pulses to run rtl_433 on.
                 None if c.raw_pairs.is_empty() => {}
                 None => {
-                    classifier.classify(c.id, at, c.snr_db(), to_ook(&c.raw_pairs, c.frequency))?;
+                    let inverted = to_ook_inverted(&c.raw_pairs, c.frequency);
+                    classifier.classify(c.id, at, c.snr_db(), to_ook(&c.raw_pairs, c.frequency), inverted)?;
                     pending.insert(c.id);
                 }
             }
@@ -547,7 +548,7 @@ mod tests {
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else {
             unreachable!("a JSON object")
         };
-        Message { protocol: 19, model: model.to_string(), fields }
+        Message { protocol: 19, model: model.to_string(), fields, inverted: false }
     }
 
     /// An unknown capture of burst `start_us` (session 1) from path `rf`, with rtl_433's outcome.
@@ -769,7 +770,7 @@ mod tests {
             if !id.is_null() {
                 fields.insert("id".to_string(), id);
             }
-            Rtl433Outcome { messages: vec![Message { protocol: 19, model: "Nexus-TH".to_string(), fields }], hidden: None }
+            Rtl433Outcome { messages: vec![Message { protocol: 19, model: "Nexus-TH".to_string(), fields, inverted: false }], hidden: None }
         };
         for (id, value) in [(1, serde_json::json!(0)), (2, serde_json::json!(0)), (3, serde_json::Value::Null)] {
             state.file(&mut captures, id, no_id(value));

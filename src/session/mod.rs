@@ -677,7 +677,7 @@ pub(crate) mod test_support {
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}) else {
             unreachable!("a JSON object")
         };
-        let message = crate::classify::rtl433::Message { protocol: 19, model: "Nexus-TH".to_string(), fields };
+        let message = crate::classify::rtl433::Message { protocol: 19, model: "Nexus-TH".to_string(), fields, inverted: false };
         crate::capture::Rtl433Outcome {
             messages: vec![message.clone(), message],
             hidden: Some(crate::classify::rules::Verdict::Repeated(0)),

@@ -914,7 +914,7 @@ dependencies = [
 [[package]]
 name = "kat-core"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#647464db91f78e8acf77b24977dcd92eec753938"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#7a971e928954c8cb5688bd6a972844cb510a4137"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "kat-radio"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#647464db91f78e8acf77b24977dcd92eec753938"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#7a971e928954c8cb5688bd6a972844cb510a4137"
 dependencies = [
  "anyhow",
  "chrono",
@@ -981,7 +981,7 @@ checksum = "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"
 [[package]]
 name = "libhackrf"
 version = "0.1.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#647464db91f78e8acf77b24977dcd92eec753938"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#7a971e928954c8cb5688bd6a972844cb510a4137"
 dependencies = [
  "num-complex",
 ]
@@ -1438,7 +1438,7 @@ dependencies = [
 [[package]]
 name = "rtl-sdr-rs"
 version = "0.3.1"
-source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#647464db91f78e8acf77b24977dcd92eec753938"
+source = "git+https://github.com/rndforge/kat-core?branch=feat%2Frtl433-one-per-device#7a971e928954c8cb5688bd6a972844cb510a4137"
 dependencies = [
  "byteorder",
  "log",
