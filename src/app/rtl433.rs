@@ -157,7 +157,7 @@ fn copies(captures: &[Capture], at: usize) -> Vec<(usize, Verdict)> {
     let by_rule = |c: &Capture| matches!(c.hidden_by_rtl433(), Some(Verdict::Repeated(_) | Verdict::KnownDevice(_)));
     let may_be_copy = |c: &Capture| {
         c.status == CaptureStatus::Unknown
-            && c.rtl433.as_ref().is_some_and(|o| o.hidden.is_none() && may_hide_copy(&o.messages))
+            && c.rtl433.as_ref().is_some_and(|o| o.hidden.is_none() && may_hide_copy(&o.messages, c.snr_db()))
     };
     let capture = &captures[at];
     let mut others = captures.iter().enumerate().filter(|(_, other)| capture.same_burst_other_path(other));
@@ -359,11 +359,11 @@ impl Rtl433State {
             }
             let at = on_air_time(epochs, c);
             match &c.rtl433 {
-                Some(outcome) => classifier.seen(at, outcome.messages.clone())?,
+                Some(outcome) => classifier.seen(at, c.snr_db(), outcome.messages.clone())?,
                 // A key file's capture: no pulses to run rtl_433 on.
                 None if c.raw_pairs.is_empty() => {}
                 None => {
-                    classifier.classify(c.id, at, to_ook(&c.raw_pairs, c.frequency))?;
+                    classifier.classify(c.id, at, c.snr_db(), to_ook(&c.raw_pairs, c.frequency))?;
                     pending.insert(c.id);
                 }
             }
