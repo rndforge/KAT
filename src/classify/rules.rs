@@ -24,6 +24,10 @@
 //! system device, a model the table does not know) stays visible whatever the rules say: rtl_433
 //! saw something in it that is no sensor. In the live data no capture held both.
 //!
+//! A label on noise ([noise_label]: a model of [NOISE_PRONE_MODELS] in a capture weaker than
+//! [NOISE_SNR_DB]) is no sighting of its device and keeps no capture visible: those models'
+//! decoders print a message for noise with a new id each time.
+//!
 //! In the live data (5.5 h at 433.92 MHz) the two rules hid 55 % of the Unknown captures, all of
 //! them weather sensors.
 
@@ -45,6 +49,31 @@ pub const WINDOW: Duration = Duration::seconds(600);
 /// The least time between two sightings that count for [SightingLog] (a transmission split into
 /// several captures is one sighting).
 pub const MIN_GAP: Duration = Duration::seconds(20);
+/// Models rtl_433 printed for noise and for keyfobs, with a new id each time, in KAT's
+/// measurements: at least twice each, and never for a device that was there. The live data
+/// (2321 unknown captures of a night at 433.92 MHz, 2026-12-13, their pulses also inverted) gave
+/// 247 such messages, 240 of them below [NOISE_SNR_DB] (Interlogix-Security 175); the unknown
+/// keyfobs of KAT's corpus of recordings gave the rest. A model seen once is not listed.
+pub const NOISE_PRONE_MODELS: &[&str] = &[
+    "Acurite-986",
+    "Acurite-Rain",
+    "Ambientweather-F007TH",
+    "BurnhardBBQ",
+    "Calibeur-RF104",
+    "FHT",
+    "FS20",
+    "Ford-CarRemote",
+    "Interlogix-Security",
+    "Markisol",
+    "Oregon-CM180i",
+    "Regency-Remote",
+    "Springfield-Soil",
+    "TFA-303221",
+    "Watts-WFHTRF",
+];
+/// Below this SNR a message of a [NOISE_PRONE_MODELS] model is taken for a label on noise. A
+/// stronger one counts: a device of such a model may be there.
+pub const NOISE_SNR_DB: f32 = 5.0;
 
 /// Why a capture may be hidden. A message is named by its place in the capture's messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,29 +88,44 @@ pub enum Verdict {
     CopyOf(u32),
 }
 
-/// Whether a capture received at `at`, with these messages, may be hidden, and why: Repeated
-/// before Known device; never with a message of a model that may not be hidden. The capture's
+/// Whether a capture received at `at` with an SNR of `snr_db` (None: not measured), with these
+/// messages, may be hidden, and why: Repeated before Known device; never with a message of a
+/// model that may not be hidden, unless that is a label on noise ([noise_label]). The capture's
 /// devices are recorded in `log` either way.
-pub fn judge(messages: &[Message], at: DateTime<Utc>, log: &mut SightingLog) -> Option<Verdict> {
+pub fn judge(messages: &[Message], at: DateTime<Utc>, snr_db: Option<f32>, log: &mut SightingLog) -> Option<Verdict> {
     let repeated = repeated_message(messages).map(Verdict::Repeated);
-    let known = log.sight(messages, at).map(Verdict::KnownDevice);
-    if !may_hide_copy(messages) {
+    let known = log.sight(messages, at, snr_db).map(Verdict::KnownDevice);
+    if !may_hide_copy(messages, snr_db) {
         return None;
     }
     repeated.or(known)
 }
 
-/// Whether a capture with these messages may be hidden as the copy of a hidden one
-/// ([Verdict::CopyOf]): every message is of a filterable model. Also when rtl_433 decoded
-/// nothing from it (the FM path's pulses of an OOK sensor often give nothing).
-pub fn may_hide_copy(messages: &[Message]) -> bool {
-    messages.iter().all(|m| filterable(&m.model))
+/// Whether a capture with these messages and this SNR may be hidden as the copy of a hidden one
+/// ([Verdict::CopyOf]): every message is of a filterable model or a label on noise
+/// ([noise_label]). Also when rtl_433 decoded nothing from it (the FM path's pulses of an OOK
+/// sensor often give nothing).
+pub fn may_hide_copy(messages: &[Message], snr_db: Option<f32>) -> bool {
+    messages.iter().all(|m| filterable(&m.model) || noise_label(m, snr_db))
 }
 
-/// Whether rtl_433 decoded something from a capture, and only models that may be hidden: a
-/// sensor, though maybe not confirmed by a rule ([judge]).
-pub fn only_sensors(messages: &[Message]) -> bool {
-    !messages.is_empty() && may_hide_copy(messages)
+/// Whether rtl_433 decoded a sensor from a capture with this SNR, and nothing else but labels on
+/// noise: a sensor, though maybe not confirmed by a rule ([judge]).
+pub fn only_sensors(messages: &[Message], snr_db: Option<f32>) -> bool {
+    let sensor = |m: &Message| filterable(&m.model) && !noise_label(m, snr_db);
+    messages.iter().any(sensor) && may_hide_copy(messages, snr_db)
+}
+
+/// Whether `model`'s decoder labels noise ([NOISE_PRONE_MODELS]).
+pub fn noise_prone(model: &str) -> bool {
+    NOISE_PRONE_MODELS.contains(&model)
+}
+
+/// Whether `message`, from a capture with an SNR of `snr_db`, is taken for a label rtl_433 put on
+/// noise: its model labels noise ([noise_prone]) and the capture is weaker than [NOISE_SNR_DB].
+/// Not when the SNR was not measured (a file of pulses, a Flipper).
+pub fn noise_label(message: &Message, snr_db: Option<f32>) -> bool {
+    noise_prone(&message.model) && snr_db.is_some_and(|snr| snr < NOISE_SNR_DB)
 }
 
 /// The first message of a filterable model that the capture holds twice or more, its
@@ -159,12 +203,17 @@ impl SightingLog {
         Self::default()
     }
 
-    /// For a capture at `at`: the first message whose device was seen in at least two earlier
-    /// captures within [WINDOW], each [MIN_GAP] or more after the one before, with `at` [MIN_GAP]
-    /// or more after the last of them. Then records the capture's devices as seen at `at`.
-    pub fn sight(&mut self, messages: &[Message], at: DateTime<Utc>) -> Option<usize> {
-        let devices: Vec<(usize, Device)> =
-            messages.iter().enumerate().filter_map(|(i, m)| Some((i, device(m)?))).collect();
+    /// For a capture at `at` with an SNR of `snr_db`: the first message whose device was seen in
+    /// at least two earlier captures within [WINDOW], each [MIN_GAP] or more after the one before,
+    /// with `at` [MIN_GAP] or more after the last of them. Then records the capture's devices as
+    /// seen at `at`. Labels on noise ([noise_label]) are no sightings.
+    pub fn sight(&mut self, messages: &[Message], at: DateTime<Utc>, snr_db: Option<f32>) -> Option<usize> {
+        let devices: Vec<(usize, Device)> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !noise_label(m, snr_db))
+            .filter_map(|(i, m)| Some((i, device(m)?)))
+            .collect();
         let known = devices.iter().find(|(_, d)| self.is_known(d, at)).map(|&(i, _)| i);
         for (_, d) in devices {
             self.record(d, at);
@@ -246,10 +295,10 @@ mod tests {
 
     #[test]
     fn a_copy_may_be_hidden_only_with_nothing_but_filterable_models() {
-        assert!(may_hide_copy(&[]), "rtl_433 decoded nothing from it");
-        assert!(may_hide_copy(&[nexus(185, 3.5)]));
-        assert!(!may_hide_copy(&[nexus(185, 3.5), message("Generic-Remote", json!({"id": 4660}))]));
-        assert!(!may_hide_copy(&[message("Some-Future-Sensor", json!({"id": 7}))]));
+        assert!(may_hide_copy(&[], None), "rtl_433 decoded nothing from it");
+        assert!(may_hide_copy(&[nexus(185, 3.5)], None));
+        assert!(!may_hide_copy(&[nexus(185, 3.5), message("Generic-Remote", json!({"id": 4660}))], None));
+        assert!(!may_hide_copy(&[message("Some-Future-Sensor", json!({"id": 7}))], None));
     }
 
     #[test]
@@ -302,62 +351,62 @@ mod tests {
     #[test]
     fn a_device_seen_in_two_spaced_earlier_captures_is_known() {
         let mut log = SightingLog::new();
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(0)), None);
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(58)), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(0), None), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(58), None), None);
         let third = [nexus(185, 3.6)];
-        assert_eq!(log.sight(&third, t(116)), Some(0));
+        assert_eq!(log.sight(&third, t(116), None), Some(0));
     }
 
     #[test]
     fn sightings_closer_than_the_gap_count_once() {
         let mut log = SightingLog::new();
-        log.sight(&[nexus(185, 3.5)], t(0));
-        log.sight(&[nexus(185, 3.5)], t(10));
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(60)), None);
+        log.sight(&[nexus(185, 3.5)], t(0), None);
+        log.sight(&[nexus(185, 3.5)], t(10), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(60), None), None);
     }
 
     #[test]
     fn a_capture_too_soon_after_the_last_sighting_is_not_known() {
         let mut log = SightingLog::new();
-        log.sight(&[nexus(185, 3.5)], t(0));
-        log.sight(&[nexus(185, 3.5)], t(58));
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(70)), None);
+        log.sight(&[nexus(185, 3.5)], t(0), None);
+        log.sight(&[nexus(185, 3.5)], t(58), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(70), None), None);
     }
 
     #[test]
     fn sightings_older_than_the_window_do_not_count() {
         let mut log = SightingLog::new();
-        log.sight(&[nexus(185, 3.5)], t(0));
-        log.sight(&[nexus(185, 3.5)], t(100));
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(700)), None, "the sighting at 0 is 700 s old");
+        log.sight(&[nexus(185, 3.5)], t(0), None);
+        log.sight(&[nexus(185, 3.5)], t(100), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(700), None), None, "the sighting at 0 is 700 s old");
     }
 
     #[test]
     fn only_sightings_before_the_capture_count() {
         let mut log = SightingLog::new();
-        log.sight(&[nexus(185, 3.5)], t(100));
-        log.sight(&[nexus(185, 3.5)], t(200));
-        assert_eq!(log.sight(&[nexus(185, 3.5)], t(50)), None);
+        log.sight(&[nexus(185, 3.5)], t(100), None);
+        log.sight(&[nexus(185, 3.5)], t(200), None);
+        assert_eq!(log.sight(&[nexus(185, 3.5)], t(50), None), None);
     }
 
     #[test]
     fn other_devices_and_ids_of_0_are_not_known() {
         let mut log = SightingLog::new();
         for at in [0, 60] {
-            log.sight(&[nexus(185, 3.5), nexus(0, 3.5)], t(at));
+            log.sight(&[nexus(185, 3.5), nexus(0, 3.5)], t(at), None);
         }
-        assert_eq!(log.sight(&[nexus(87, 3.5)], t(120)), None);
-        assert_eq!(log.sight(&[nexus(0, 3.5)], t(120)), None);
+        assert_eq!(log.sight(&[nexus(87, 3.5)], t(120), None), None);
+        assert_eq!(log.sight(&[nexus(0, 3.5)], t(120), None), None);
     }
 
     #[test]
     fn judge_prefers_repeated_and_records_the_devices_either_way() {
         let mut log = SightingLog::new();
         let twice = [nexus(185, 3.5), nexus(185, 3.5)];
-        assert_eq!(judge(&twice, t(0), &mut log), Some(Verdict::Repeated(0)));
-        assert_eq!(judge(&twice, t(60), &mut log), Some(Verdict::Repeated(0)));
+        assert_eq!(judge(&twice, t(0), None, &mut log), Some(Verdict::Repeated(0)));
+        assert_eq!(judge(&twice, t(60), None, &mut log), Some(Verdict::Repeated(0)));
         let once = [nexus(185, 3.5)];
-        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(0)));
+        assert_eq!(judge(&once, t(120), None, &mut log), Some(Verdict::KnownDevice(0)));
     }
 
     #[test]
@@ -365,19 +414,79 @@ mod tests {
         let mut log = SightingLog::new();
         let remote = message("Generic-Remote", json!({"id": 4660, "cmd": 8}));
         let with_remote = [nexus(185, 3.5), nexus(185, 3.5), remote];
-        assert_eq!(judge(&with_remote, t(0), &mut log), None);
+        assert_eq!(judge(&with_remote, t(0), None, &mut log), None);
         let unknown = message("Some-Future-Sensor", json!({"id": 7}));
         let with_unknown = [nexus(185, 3.5), nexus(185, 3.5), unknown];
-        assert_eq!(judge(&with_unknown, t(60), &mut log), None);
+        assert_eq!(judge(&with_unknown, t(60), None, &mut log), None);
         // Their sensor sightings still count for later captures.
         let once = [nexus(185, 3.5)];
-        assert_eq!(judge(&once, t(120), &mut log), Some(Verdict::KnownDevice(0)));
+        assert_eq!(judge(&once, t(120), None, &mut log), Some(Verdict::KnownDevice(0)));
     }
 
     #[test]
     fn judge_hides_nothing_without_a_rule() {
         let mut log = SightingLog::new();
-        assert_eq!(judge(&[nexus(185, 3.5)], t(0), &mut log), None);
-        assert_eq!(judge(&[], t(10), &mut log), None);
+        assert_eq!(judge(&[nexus(185, 3.5)], t(0), None, &mut log), None);
+        assert_eq!(judge(&[], t(10), None, &mut log), None);
+    }
+
+    const WEAK: Option<f32> = Some(3.2);
+    const STRONG: Option<f32> = Some(12.0);
+
+    /// An id of 24 bits as Interlogix-Security prints it.
+    fn interlogix(id: &str) -> Message {
+        message("Interlogix-Security", json!({"id": id, "subtype": "contact"}))
+    }
+
+    /// A noise-prone model is a label on noise in a weak capture only; unmeasured is not weak.
+    #[test]
+    fn a_noise_prone_model_in_a_weak_capture_is_a_label_on_noise() {
+        assert!(noise_label(&interlogix("830808"), WEAK));
+        assert!(!noise_label(&interlogix("830808"), STRONG));
+        assert!(!noise_label(&interlogix("830808"), Some(NOISE_SNR_DB)), "5 dB is not below 5 dB");
+        assert!(!noise_label(&interlogix("830808"), None), "a file of pulses: the SNR is unknown");
+        assert!(!noise_label(&nexus(185, 3.5), WEAK), "Nexus-TH is no noise-prone model");
+    }
+
+    #[test]
+    fn noise_prone_models_are_in_kats_table() {
+        for model in NOISE_PRONE_MODELS {
+            assert!(class_of(model).is_some(), "{model}");
+        }
+    }
+
+    #[test]
+    fn a_label_on_noise_is_no_sighting() {
+        let f007th = |id: u64| message("Ambientweather-F007TH", json!({"id": id, "channel": 1}));
+        let mut log = SightingLog::new();
+        for at in [0, 60] {
+            log.sight(&[f007th(212)], t(at), WEAK);
+        }
+        assert_eq!(log.sight(&[f007th(212)], t(120), STRONG), None, "the weak ones did not count");
+        log.sight(&[f007th(212)], t(180), STRONG);
+        assert_eq!(log.sight(&[f007th(212)], t(240), STRONG), Some(0), "the strong ones do");
+    }
+
+    /// A label on noise beside a repeated sensor keeps it no longer in view; a strong message of
+    /// the same model, which may be a device that is there, does.
+    #[test]
+    fn a_label_on_noise_keeps_no_capture_in_view() {
+        let mut log = SightingLog::new();
+        let with_label = [nexus(185, 3.5), nexus(185, 3.5), interlogix("830808")];
+        assert_eq!(judge(&with_label, t(0), WEAK, &mut log), Some(Verdict::Repeated(0)));
+        assert_eq!(judge(&with_label, t(60), STRONG, &mut log), None);
+        assert!(may_hide_copy(&[interlogix("830808")], WEAK));
+        assert!(!may_hide_copy(&[interlogix("830808")], None));
+    }
+
+    /// Labels on noise alone make no sensor; beside a sensor they do not hide it either.
+    #[test]
+    fn labels_on_noise_alone_are_no_sensor() {
+        let f007th = message("Ambientweather-F007TH", json!({"id": 212, "channel": 1}));
+        assert!(!only_sensors(&[f007th.clone()], WEAK));
+        assert!(only_sensors(&[f007th.clone()], STRONG));
+        assert!(!only_sensors(&[interlogix("830808")], WEAK));
+        assert!(only_sensors(&[nexus(185, 3.5), interlogix("830808")], WEAK));
+        assert!(!only_sensors(&[nexus(185, 3.5), interlogix("830808")], STRONG));
     }
 }

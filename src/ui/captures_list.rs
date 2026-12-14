@@ -12,7 +12,7 @@ use crate::app::{App, Column, RadioState, Sort};
 use crate::capture::{Capture, CaptureStatus, KeyRecovery, ModulationType, Rtl433Outcome};
 use crate::classify::mapping::{class_of, DeviceClass};
 use crate::classify::rtl433::Message;
-use crate::classify::rules::Verdict;
+use crate::classify::rules::{noise_label, Verdict};
 use crate::protocols::hitag2_keys::{self, ShownKey};
 use crate::radio::hopper::format_mhz;
 use crate::saved_fobs::SavedFobMatch;
@@ -531,10 +531,11 @@ fn rtl433_device(message: &Message) -> String {
     text
 }
 
-/// The "rtl_433:" and "Sensor:" fields of an unknown capture rtl_433 found something in: what it
-/// decoded (the message the verdict names, else the first) and what kind of device that is, and
-/// whether that makes it a sensor the list may hide, and why ([crate::classify::rules]).
-fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
+/// The "rtl_433:" and "Sensor:" fields of an unknown capture rtl_433 found something in, received
+/// with an SNR of `snr_db`: what it decoded (the message the verdict names, else the first) and
+/// what kind of device that is, and whether that makes it a sensor the list may hide, and why
+/// ([crate::classify::rules]). A label on noise ([noise_label]) says so and keeps nothing in view.
+fn rtl433_fields(outcome: &Rtl433Outcome, snr_db: Option<f32>) -> Vec<Field> {
     let dim = Style::default().fg(Color::DarkGray);
     let named = match outcome.hidden {
         Some(Verdict::Repeated(i) | Verdict::KnownDevice(i)) => i,
@@ -546,12 +547,16 @@ fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
             let more = outcome.messages.len() - 1;
             let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
             let kind = class_of(&message.model).map_or("a model not in KAT's table", DeviceClass::label);
-            Span::styled(format!("{} — {kind}{more}", rtl433_device(message)), theme::TEXT)
+            let noise = if noise_label(message, snr_db) { ", likely noise" } else { "" };
+            Span::styled(format!("{} — {kind}{noise}{more}", rtl433_device(message)), theme::TEXT)
         }
     };
     let not_hidden = || {
-        let classes: Vec<Option<DeviceClass>> = outcome.messages.iter().map(|m| class_of(&m.model)).collect();
-        if classes.contains(&None) {
+        let counted = outcome.messages.iter().filter(|m| !noise_label(m, snr_db));
+        let classes: Vec<Option<DeviceClass>> = counted.map(|m| class_of(&m.model)).collect();
+        if classes.is_empty() && !outcome.messages.is_empty() {
+            Some("no: a weak signal, and its decoder labels noise")
+        } else if classes.contains(&None) {
             Some("no: a model not in KAT's table")
         } else if classes.contains(&Some(DeviceClass::Remote)) {
             Some("no: a remote")
@@ -703,7 +708,7 @@ fn signal_detail_lines(
     // What rtl_433 found in an unknown capture (config [rtl433]); nothing for one it decoded
     // nothing from, which stays plain Unknown.
     if let Some(outcome) = capture.rtl433_found() {
-        lines.extend(detail_row(rtl433_fields(outcome), max));
+        lines.extend(detail_row(rtl433_fields(outcome, capture.snr_db()), max));
     }
 
     // The whole frame: a PSA frame's last 16 bits are in `data_extra` (issue #6: "only 8 of the
@@ -1027,22 +1032,36 @@ mod tests {
         let nexus = message("Nexus-TH", serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}));
         let outcome = |messages: Vec<Message>, hidden| Rtl433Outcome { messages, hidden };
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))))),
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))), None)),
             "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: yes: repeated in the capture"
         );
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))))),
+            fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))), None)),
             "rtl_433: nothing decoded | Sensor: yes: other path of #07"
         );
-        assert_eq!(fields_text(&rtl433_fields(&outcome(Vec::new(), None))), "rtl_433: nothing decoded");
+        assert_eq!(fields_text(&rtl433_fields(&outcome(Vec::new(), None), None)), "rtl_433: nothing decoded");
         let remote = message("Generic-Remote", serde_json::json!({"id": "0x1234", "cmd": 8}));
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![remote], None))),
+            fields_text(&rtl433_fields(&outcome(vec![remote], None), None)),
             "rtl_433: Generic-Remote id 0x1234 — remote | Sensor: no: a remote"
         );
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![nexus], None))),
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone()], None), None)),
             "rtl_433: Nexus-TH id 185 ch 1 — sensor | Sensor: not confirmed (once, not repeated)"
+        );
+        // A label on noise: weak, and of a model whose decoder labels noise.
+        let interlogix = message("Interlogix-Security", serde_json::json!({"id": "830808"}));
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![interlogix.clone()], None), Some(3.2))),
+            "rtl_433: Interlogix-Security id 830808 — alarm system device, likely noise | Sensor: no: a weak signal, and its decoder labels noise"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![interlogix.clone()], None), Some(12.0))),
+            "rtl_433: Interlogix-Security id 830808 — alarm system device | Sensor: no: an alarm system device"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![nexus, interlogix], None), Some(3.2))),
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: not confirmed (once, not repeated)"
         );
     }
 

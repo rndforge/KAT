@@ -447,8 +447,15 @@ impl Capture {
     /// [rules::only_sensors]: crate::classify::rules::only_sensors
     pub fn unconfirmed_sensor(&self) -> bool {
         let unknown = self.status == CaptureStatus::Unknown && self.own_tx.is_none();
-        let only_sensors = |o: &Rtl433Outcome| o.hidden.is_none() && crate::classify::rules::only_sensors(&o.messages);
+        let only_sensors =
+            |o: &Rtl433Outcome| o.hidden.is_none() && crate::classify::rules::only_sensors(&o.messages, self.snr_db());
         unknown && self.rtl433.as_ref().is_some_and(only_sensors)
+    }
+
+    /// The burst's SNR as KAT's receiver measured it ([RfMeasurement::snr_db]); None for a file of
+    /// pulses and a Flipper.
+    pub fn snr_db(&self) -> Option<f32> {
+        self.measured.map(|m| m.snr_db)
     }
 
     /// Whether `other` holds the same received burst from the other demodulator path: the AM and
