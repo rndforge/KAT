@@ -31,7 +31,7 @@
 //! In the live data (5.5 h at 433.92 MHz) the two rules hid 55 % of the Unknown captures, all of
 //! them weather sensors.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,46 @@ impl SightingLog {
         times.retain(|&t| latest - t <= WINDOW);
         // Devices not seen within WINDOW of `at` (noise labels with random ids among them).
         self.seen.retain(|_, times| times.iter().any(|&t| at - t <= WINDOW));
+    }
+}
+
+/// The devices rtl_433 named in two captures at least [MIN_GAP] and at most [WINDOW] apart, for
+/// `[rtl433] one_per_device`: a device that is there sends again, while a label rtl_433 puts on
+/// noise names a new id each time (in a night of live data, 60 of the 90 captures one_per_device
+/// kept as a device's first were such labels). Any device with a real id counts ([identity]), of
+/// whatever class; labels on noise ([noise_label]) are no sightings. A confirmed device stays
+/// confirmed. The sightings of the others are kept as [SightingLog] keeps them: the order they come
+/// in does not matter, as long as none comes more than [WINDOW] after a later one.
+#[derive(Debug, Default)]
+pub struct Confirmations {
+    confirmed: HashSet<Device>,
+    seen: HashMap<Device, Vec<DateTime<Utc>>>,
+}
+
+impl Confirmations {
+    /// Record the devices of a capture at `at` with an SNR of `snr_db`.
+    pub fn sight(&mut self, messages: &[Message], at: DateTime<Utc>, snr_db: Option<f32>) {
+        let devices = messages.iter().filter(|m| !noise_label(m, snr_db)).filter_map(identity);
+        for device in devices {
+            if self.confirmed.contains(&device) {
+                continue;
+            }
+            let times = self.seen.entry(device.clone()).or_default();
+            if times.iter().any(|&t| (MIN_GAP..=WINDOW).contains(&(at - t).abs())) {
+                self.seen.remove(&device);
+                self.confirmed.insert(device);
+            } else if !times.contains(&at) {
+                times.push(at);
+                let latest = times.iter().copied().max().unwrap_or(at);
+                times.retain(|&t| latest - t <= WINDOW);
+            }
+        }
+        self.seen.retain(|_, times| times.iter().any(|&t| at - t <= WINDOW));
+    }
+
+    /// Whether `device` was named in two captures [MIN_GAP] to [WINDOW] apart.
+    pub fn confirmed(&self, device: &Device) -> bool {
+        self.confirmed.contains(device)
     }
 }
 
@@ -488,5 +528,50 @@ mod tests {
         assert!(!only_sensors(&[interlogix("830808")], WEAK));
         assert!(only_sensors(&[nexus(185, 3.5), interlogix("830808")], WEAK));
         assert!(!only_sensors(&[nexus(185, 3.5), interlogix("830808")], STRONG));
+    }
+
+    fn identity_of(message: &Message) -> Device {
+        identity(message).expect("a real id")
+    }
+
+    /// A device is confirmed by its second sighting, 20 s to 10 min after the first, earlier or
+    /// later, and stays confirmed.
+    #[test]
+    fn a_device_named_twice_at_a_sensors_pace_is_confirmed() {
+        let nexus_185 = identity_of(&nexus(185, 3.5));
+        let mut confirmations = Confirmations::default();
+        confirmations.sight(&[nexus(185, 3.5)], t(100), None);
+        assert!(!confirmations.confirmed(&nexus_185), "named once");
+        confirmations.sight(&[nexus(185, 3.6)], t(110), None);
+        assert!(!confirmations.confirmed(&nexus_185), "10 s later: the same transmission, split");
+        confirmations.sight(&[nexus(185, 3.6)], t(40), None);
+        assert!(confirmations.confirmed(&nexus_185), "60 s earlier");
+        confirmations.sight(&[nexus(87, 3.5)], t(5000), None);
+        assert!(confirmations.confirmed(&nexus_185), "confirmed for good");
+    }
+
+    #[test]
+    fn sightings_further_apart_than_the_window_confirm_nothing() {
+        let mut confirmations = Confirmations::default();
+        confirmations.sight(&[nexus(185, 3.5)], t(0), None);
+        confirmations.sight(&[nexus(185, 3.5)], t(601), None);
+        assert!(!confirmations.confirmed(&identity_of(&nexus(185, 3.5))));
+    }
+
+    /// Any device with a real id counts, a remote as well; a label on noise does not, nor does a
+    /// message without an id.
+    #[test]
+    fn labels_on_noise_confirm_no_device() {
+        let remote = message("Generic-Remote", json!({"id": 4660}));
+        let mut confirmations = Confirmations::default();
+        for at in [0, 60] {
+            confirmations.sight(&[interlogix("830808"), remote.clone()], t(at), WEAK);
+        }
+        assert!(!confirmations.confirmed(&identity_of(&interlogix("830808"))));
+        assert!(confirmations.confirmed(&identity_of(&remote)));
+        for at in [120, 180] {
+            confirmations.sight(&[interlogix("830808")], t(at), STRONG);
+        }
+        assert!(confirmations.confirmed(&identity_of(&interlogix("830808"))), "strong: a device may be there");
     }
 }

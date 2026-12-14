@@ -12,7 +12,8 @@
 //!
 //! With `one_per_device` the list and the saved session keep one capture per device rtl_433
 //! decodes, the first: later ones are dropped from the list ([OnePerDevice]), and a capture is not
-//! saved while it waits for rtl_433's answer ([Rtl433State::holds_back]).
+//! saved while it waits for rtl_433's answer ([Rtl433State::holds_back]). A device counts once
+//! rtl_433 has named it twice at a sensor's pace ([Confirmations]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ use crate::classify::mapping::{class_of, TABLE_VERSION};
 use crate::classify::ook::to_ook;
 use crate::classify::rtl433::Version;
 use crate::classify::rtl433::Message;
-use crate::classify::rules::{identity, may_hide_copy, Device, Verdict};
+use crate::classify::rules::{identity, may_hide_copy, Confirmations, Device, Verdict};
 use crate::plural;
 
 /// What rtl_433's side has to tell the user.
@@ -74,6 +75,11 @@ pub struct Rtl433State {
 /// decoder labels (without an id, or id 0, in the corpus described in src/classify/rules.rs)
 /// do not shrink to one. Only captures of this run are dropped: a restored one is in the saved
 /// session already, and stays.
+///
+/// A device without a capture adds one only once it is confirmed ([Confirmations]): a label
+/// rtl_433 puts on noise names a new id each time, and beside a device that has its capture such
+/// a label kept a later capture of that device. A capture holding nothing but unconfirmed devices
+/// is kept as an unknown signal, and becomes their capture.
 #[derive(Default)]
 struct OnePerDevice {
     on: bool,
@@ -82,11 +88,28 @@ struct OnePerDevice {
     /// Devices whose capture is in session.db but not in the list (not restored). Captures
     /// `session_keep` deletes later stay in here until the next start.
     stored: HashSet<Device>,
+    /// The devices named in two captures at a sensor's pace; those of every capture answered or
+    /// handed as seen count, dropped ones too.
+    confirmations: Confirmations,
     /// Bursts whose capture was dropped ([burst]): the other demodulator path's capture of one
     /// goes with it.
     dropped_bursts: HashSet<(u64, u64)>,
     /// Captures dropped this run.
     dropped: usize,
+}
+
+/// How a message of an unknown capture counts for `one_per_device` ([OnePerDevice::counts]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counts {
+    /// It names no device (no real id): the capture is kept for it.
+    Unnamed,
+    /// Its device has its capture ([OnePerDevice::has_capture]).
+    Known,
+    /// A confirmed device without a capture: the capture is kept as its capture.
+    New,
+    /// A device without a capture that is not confirmed (named once so far, or a label on noise):
+    /// it counts for nothing.
+    Doubtful,
 }
 
 /// The burst a received capture came from: its receive session and its start on the air.
@@ -106,19 +129,34 @@ impl OnePerDevice {
         self.stored.contains(device) || captures.iter().any(holds)
     }
 
-    /// Whether every message rtl_433 decoded from `c` is of a device that has its capture
-    /// ([Self::has_capture]); true when it decoded nothing.
-    fn adds_no_device(&self, captures: &[Capture], c: &Capture, gone: &HashSet<u32>) -> bool {
+    /// How `message`, of capture `c`, counts ([Counts]).
+    fn counts(&self, captures: &[Capture], c: &Capture, message: &Message, gone: &HashSet<u32>) -> Counts {
+        let Some(device) = identity(message) else {
+            return Counts::Unnamed;
+        };
+        if self.has_capture(captures, &device, c.id, gone) {
+            Counts::Known
+        } else if self.confirmations.confirmed(&device) {
+            Counts::New
+        } else {
+            Counts::Doubtful
+        }
+    }
+
+    /// Whether `c` adds nothing: every message rtl_433 decoded from it is of a device that has
+    /// its capture or of an unconfirmed one ([Counts]); true when it decoded nothing.
+    fn adds_nothing(&self, captures: &[Capture], c: &Capture, gone: &HashSet<u32>) -> bool {
         let Some(outcome) = &c.rtl433 else {
             return false;
         };
-        outcome.messages.iter().all(|m| identity(m).is_some_and(|d| self.has_capture(captures, &d, c.id, gone)))
+        let nothing = |m: &Message| matches!(self.counts(captures, c, m, gone), Counts::Known | Counts::Doubtful);
+        outcome.messages.iter().all(nothing)
     }
 
     /// The captures to drop now that `captures[at]` has its outcome (`gone`: those dropped
-    /// already): `at`, an unknown capture, when it adds no device ([Self::adds_no_device]) and
-    /// rtl_433 decoded something from it, or it is the other path's capture of a dropped burst;
-    /// with it, the other path's capture of its burst that has its outcome and adds no device.
+    /// already): `at`, an unknown capture, when it adds nothing ([Self::adds_nothing]) and holds a
+    /// device that has its capture, or it is the other path's capture of a dropped burst; with it,
+    /// the other path's capture of its burst that has its outcome and adds nothing.
     fn duplicates(&mut self, captures: &[Capture], at: usize, gone: &HashSet<u32>) -> Vec<u32> {
         let c = &captures[at];
         let unknown = |c: &Capture| c.status == CaptureStatus::Unknown && c.own_tx.is_none() && !self.saved.contains(&c.id);
@@ -126,14 +164,15 @@ impl OnePerDevice {
             return Vec::new();
         };
         let follows_dropped = burst(c).is_some_and(|b| self.dropped_bursts.contains(&b));
-        if (outcome.messages.is_empty() && !follows_dropped) || !self.adds_no_device(captures, c, gone) {
+        let known = outcome.messages.iter().any(|m| self.counts(captures, c, m, gone) == Counts::Known);
+        if !(known || follows_dropped) || !self.adds_nothing(captures, c, gone) {
             return Vec::new();
         }
         let mut gone = gone.clone();
         gone.insert(c.id);
         let mut drop = vec![c.id];
         for other in captures.iter().filter(|other| c.same_burst_other_path(other)) {
-            if unknown(other) && !gone.contains(&other.id) && self.adds_no_device(captures, other, &gone) {
+            if unknown(other) && !gone.contains(&other.id) && self.adds_nothing(captures, other, &gone) {
                 drop.push(other.id);
             }
         }
@@ -279,6 +318,10 @@ impl Rtl433State {
             self.handed.remove(&id);
             return notices;
         };
+        if self.one.on {
+            let when = on_air_time(&mut self.epochs, &captures[at]);
+            self.one.confirmations.sight(&outcome.messages, when, captures[at].snr_db());
+        }
         captures[at].rtl433 = Some(outcome);
         for (i, verdict) in copies(captures, at) {
             if let Some(o) = captures[i].rtl433.as_mut() {
@@ -350,7 +393,7 @@ impl Rtl433State {
     /// Hand the job the unknown captures it was not given yet, once its checks passed: to classify,
     /// or (classified in an earlier run) as seen. An error when the job has ended.
     fn hand(&mut self, captures: &[Capture]) -> Result<()> {
-        let Self { classifier: Some(classifier), version: Some(_), handed, pending, epochs, .. } = self else {
+        let Self { classifier: Some(classifier), version: Some(_), handed, pending, epochs, one, .. } = self else {
             return Ok(());
         };
         for c in captures {
@@ -359,7 +402,12 @@ impl Rtl433State {
             }
             let at = on_air_time(epochs, c);
             match &c.rtl433 {
-                Some(outcome) => classifier.seen(at, c.snr_db(), outcome.messages.clone())?,
+                Some(outcome) => {
+                    if one.on {
+                        one.confirmations.sight(&outcome.messages, at, c.snr_db());
+                    }
+                    classifier.seen(at, c.snr_db(), outcome.messages.clone())?;
+                }
                 // A key file's capture: no pulses to run rtl_433 on.
                 None if c.raw_pairs.is_empty() => {}
                 None => {
@@ -762,6 +810,8 @@ mod tests {
             burst(6, RfModulation::FM, 120_000_000),
             burst(7, RfModulation::AM, 180_000_000),
             burst(8, RfModulation::FM, 180_000_000),
+            burst(9, RfModulation::AM, 240_000_000),
+            burst(10, RfModulation::FM, 240_000_000),
         ];
         assert_eq!(file_models(&mut state, &mut captures, 1, &["Nexus-TH"]), [] as [u32; 0]);
         assert_eq!(file_models(&mut state, &mut captures, 2, &[]), [] as [u32; 0], "the first burst's other path");
@@ -771,9 +821,12 @@ mod tests {
         // The duplicate first, then its other path.
         assert_eq!(file_models(&mut state, &mut captures, 5, &["Nexus-TH"]), [5]);
         assert_eq!(file_models(&mut state, &mut captures, 6, &[]), [6]);
-        // An other path that adds a device stays.
+        // An other path that adds a device stays: one named again a minute later. Named once so
+        // far, it adds nothing, and goes.
         assert_eq!(file_models(&mut state, &mut captures, 7, &["Nexus-TH"]), [7]);
-        assert_eq!(file_models(&mut state, &mut captures, 8, &["Generic-Remote"]), [] as [u32; 0]);
+        assert_eq!(file_models(&mut state, &mut captures, 8, &["Generic-Remote"]), [8], "named once");
+        assert_eq!(file_models(&mut state, &mut captures, 9, &["Nexus-TH"]), [9]);
+        assert_eq!(file_models(&mut state, &mut captures, 10, &["Generic-Remote"]), [] as [u32; 0], "named again");
     }
 
     #[test]
@@ -849,16 +902,52 @@ mod tests {
         assert_eq!(std::mem::take(&mut state.dropping), [1, 2]);
     }
 
-    /// A capture kept beside a dropped one is no copy of it any more: it holds a device of its own.
+    /// A capture kept beside a dropped one is no copy of it any more: it holds something of its
+    /// own (here a message without an id).
     #[test]
     fn a_kept_copy_of_a_dropped_capture_is_shown_again() {
         let mut state = one_per_device();
         let mut captures = vec![capture(1, RfModulation::AM, 1_000, None), capture(2, RfModulation::AM, 60_000_000, None)];
         file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
-        captures.push(capture(3, RfModulation::FM, 60_000_000, Some((&["Inkbird-ITH20R"], Some(Verdict::CopyOf(2))))));
+        let mut copy = capture(3, RfModulation::FM, 60_000_000, Some((&["Inkbird-ITH20R"], Some(Verdict::CopyOf(2)))));
+        copy.rtl433.as_mut().expect("an outcome").messages[0].fields.remove("id");
+        captures.push(copy);
         assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH"]), [2]);
-        let copy = captures.iter().find(|c| c.id == 3).expect("kept: a device of its own");
+        let copy = captures.iter().find(|c| c.id == 3).expect("kept: something of its own");
         assert_eq!(copy.rtl433.as_ref().and_then(|o| o.hidden), None);
+    }
+
+    /// A device without a capture adds one only once it is confirmed: beside a device that has
+    /// its capture, one named for the first time adds nothing, and the capture goes; named again a
+    /// minute later on its own, it is kept as that device's capture.
+    #[test]
+    fn a_device_adds_a_capture_once_confirmed() {
+        let mut state = one_per_device();
+        let mut captures: Vec<Capture> = (1..=4).map(|id| capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None)).collect();
+        assert_eq!(file_models(&mut state, &mut captures, 1, &["Nexus-TH"]), [] as [u32; 0], "named once, on its own: kept");
+        assert_eq!(file_models(&mut state, &mut captures, 2, &["Nexus-TH", "Inkbird-ITH20R"]), [2], "Inkbird named once");
+        assert_eq!(file_models(&mut state, &mut captures, 3, &["Inkbird-ITH20R"]), [] as [u32; 0], "Inkbird confirmed");
+        assert_eq!(file_models(&mut state, &mut captures, 4, &["Nexus-TH", "Inkbird-ITH20R"]), [4], "both have their capture");
+    }
+
+    /// A weak signal's label on noise confirms no device, even under the same id each time, so it
+    /// never keeps a capture beside a device that has its capture; a strong one may be a device
+    /// that is there.
+    #[test]
+    fn a_label_on_noise_never_keeps_a_capture() {
+        let with_snr = |id: u32, snr_db: f32| {
+            let mut c = capture(id, RfModulation::AM, u64::from(id) * 60_000_000, None);
+            c.measured = Some(crate::capture::RfMeasurement { offset_hz: 0.0, snr_db, deviation_hz: None, burst_us: 500, both_paths: false });
+            c
+        };
+        let mut state = one_per_device();
+        let mut captures = vec![with_snr(1, 3.0), with_snr(2, 3.0), with_snr(3, 3.0), with_snr(4, 12.0), with_snr(5, 12.0)];
+        file_models(&mut state, &mut captures, 1, &["Nexus-TH"]);
+        for id in [2, 3] {
+            assert_eq!(file_models(&mut state, &mut captures, id, &["Nexus-TH", "Interlogix-Security"]), [id], "weak");
+        }
+        assert_eq!(file_models(&mut state, &mut captures, 4, &["Nexus-TH", "Interlogix-Security"]), [4], "named once strong");
+        assert_eq!(file_models(&mut state, &mut captures, 5, &["Nexus-TH", "Interlogix-Security"]), [] as [u32; 0], "confirmed");
     }
 
     #[test]
