@@ -24,7 +24,7 @@ pub struct RxExtras {
     /// Captures in the list when the job started (to report how many it added).
     iq_captures_before: usize,
     /// Captures already looked at by the pause-after-decode logic.
-    seen_captures: usize,
+    seen_next_id: u32,
     /// With duplicates kept (`ignore_duplicates = false`): when each decoded signal was last on
     /// the air, per receive session (each radio's receive runs and IQ files have their own, so
     /// several radios do not wipe each other's).
@@ -213,7 +213,7 @@ impl RxExtras {
         Self {
             iq_job: None,
             iq_captures_before: 0,
-            seen_captures: 0,
+            seen_next_id: 1,
             recent: HashMap::new(),
         }
     }
@@ -738,11 +738,11 @@ impl App {
                 self.status_message = Some(format!("Hopping off: listening on {} MHz", format_mhz(r.tuning.frequency)));
             }
         }
-        if self.captures.len() < self.rx.seen_captures {
-            self.rx.seen_captures = self.captures.len();
-        }
         // A decode holds a hopping radio on its frequency for a few dwells (ProtoPirate's pause).
-        let new = &self.captures[self.rx.seen_captures..];
+        // New captures by id, not by the list's length: rtl_433's one_per_device can take an
+        // older capture out in the tick a new one comes in.
+        let seen = self.rx.seen_next_id;
+        let new: Vec<&Capture> = self.captures.iter().filter(|c| c.id >= seen).collect();
         for r in &mut self.radios {
             if r.hop.enabled
                 && r.state == RadioState::Receiving
@@ -751,7 +751,7 @@ impl App {
                 r.device.hop_pause(DECODE_PAUSE_DWELLS as u32);
             }
         }
-        self.rx.seen_captures = self.captures.len();
+        self.rx.seen_next_id = self.next_capture_id;
     }
 
     /// The running IQ file's progress (0..=1), for the status bar.

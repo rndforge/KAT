@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for rtl_433 25.12 in KAT's tests (src/classify/job.rs): like fake-rtl_433-ok, but for an
+# input with a line "NOISE" it first prints an Interlogix-Security message, the model whose decoder
+# labelled noise most often in KAT's measurements.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+input=$(cat)
+case "
+$input
+" in *"
+NOISE
+"*) echo '{"model" : "Interlogix-Security", "subtype" : "contact", "id" : "830808", "battery_ok" : 1, "protocol" : 100}' ;; esac
+cat "$(dirname "$0")/selftest.jsonl"

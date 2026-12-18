@@ -42,6 +42,7 @@ use super::{
     SESSION_FORMAT, SESSION_MIGRATED,
 };
 use crate::capture::Capture;
+use crate::classify::rtl433::Message;
 
 /// session.db's schema version (`PRAGMA user_version`). A newer one is a newer KAT's: left alone.
 pub const SESSION_DB_VERSION: u32 = 1;
@@ -444,6 +445,32 @@ impl SessionDb {
         Ok(loaded)
     }
 
+    /// rtl_433's messages in the rows before `key` (the captures not offered). Parsed here, row by
+    /// row: a row this KAT cannot read is left out (kat.log says so), as loading skips it.
+    pub fn rtl433_messages_before(&self, key: i64) -> rusqlite::Result<Vec<Message>> {
+        /// The one field wanted of a row's `fields`.
+        #[derive(serde::Deserialize)]
+        struct Rtl433Field {
+            rtl433: Option<crate::capture::Rtl433Outcome>,
+        }
+        let mut stmt =
+            self.conn.prepare("SELECT key, fields FROM captures WHERE key < ?1 AND instr(fields, '\"rtl433\"') > 0")?;
+        let mut rows = stmt.query([key])?;
+        let mut messages = Vec::new();
+        while let Some(r) = rows.next()? {
+            let key: i64 = r.get(0)?;
+            let read = r.get::<_, String>(1).map_err(|e| e.to_string()).and_then(|fields| {
+                serde_json::from_str::<Rtl433Field>(&fields).map_err(|e| e.to_string())
+            });
+            match read {
+                Ok(Rtl433Field { rtl433: Some(outcome) }) => messages.extend(outcome.messages),
+                Ok(Rtl433Field { rtl433: None }) => {}
+                Err(e) => tracing::warn!("Session: rtl_433's messages of row {key} are unreadable: {e}"),
+            }
+        }
+        Ok(messages)
+    }
+
     /// Move the captures of a session.json in, in one transaction. A capture already in the
     /// database (restored from it while session.json was the store) updates its row with what
     /// session.json holds, the newer state; the others are added. Returns how many were added and
@@ -511,7 +538,7 @@ pub fn newest(paths: &SessionPaths, max_captures: usize) -> Result<Option<Loaded
 
 /// Read the saved session at startup: move a session.json into the database, keep an unreadable
 /// database aside, delete the rows beyond `keep` and load the newest `max_captures`.
-pub fn startup(paths: &SessionPaths, max_captures: usize, keep: usize) -> Startup {
+pub fn startup(paths: &SessionPaths, max_captures: usize, keep: usize, rtl433_devices: bool) -> Startup {
     let mut out = Startup { writable: true, ..Startup::default() };
     let json = read_json(paths, &mut out);
     let created = !paths.db.exists();
@@ -549,7 +576,17 @@ pub fn startup(paths: &SessionPaths, max_captures: usize, keep: usize) -> Startu
             s.kat_version.as_deref().unwrap_or("?")
         )),
         Ok(s) if s.captures.is_empty() => {}
-        Ok(s) => out.restore = Some(s),
+        Ok(mut s) => {
+            let oldest = s.rows.first().map(|r| r.key);
+            match oldest.filter(|_| rtl433_devices).map(|key| db.rtl433_messages_before(key)) {
+                Some(Ok(messages)) => s.unrestored_rtl433 = messages,
+                Some(Err(e)) => out.report(format!(
+                    "Could not read the rtl_433 devices of session.db's older captures ({e}); one_per_device may keep another capture of them"
+                )),
+                None => {}
+            }
+            out.restore = Some(s);
+        }
         Err(e) => out.report(format!("Could not read session.db ({e})")),
     }
     out
@@ -686,11 +723,19 @@ impl SavedRows {
         }
     }
 
-    /// The batch that brings session.db to `captures`; from now on that is what it holds.
-    pub fn changes(&mut self, captures: &[Capture], next_capture_id: u32) -> SaveBatch {
+    /// The batch that brings session.db to `captures`; from now on that is what it holds. A
+    /// capture `held` back (it waits for rtl_433, `[rtl433] one_per_device`) is not written; a row
+    /// it already has stays as it is.
+    pub fn changes(&mut self, captures: &[Capture], next_capture_id: u32, held: &HashSet<u32>) -> SaveBatch {
         let mut now = HashMap::with_capacity(captures.len());
         let mut upserts = Vec::new();
         for c in captures {
+            if held.contains(&c.id) {
+                if let Some(&fp) = self.saved.get(&c.id) {
+                    now.insert(c.id, fp);
+                }
+                continue;
+            }
             let fp = capture_fingerprint(c);
             if self.saved.get(&c.id) != Some(&fp) {
                 upserts.push(c.clone());
@@ -833,7 +878,7 @@ mod tests {
     use std::time::Instant;
 
     fn sqlite(keep: usize) -> SessionSettings {
-        SessionSettings { store: Store::Sqlite, max_captures: 100, keep }
+        SessionSettings { store: Store::Sqlite, max_captures: 100, keep, rtl433_devices: false }
     }
 
     /// Save `captures` through a writer, and wait for it.
@@ -924,15 +969,56 @@ mod tests {
     fn a_batch_holds_only_what_changed_and_what_left() {
         let mut rows = SavedRows::default();
         let mut list: Vec<Capture> = (1..=3).map(full_capture).collect();
-        let first = rows.changes(&list, 4);
+        let first = rows.changes(&list, 4, &HashSet::new());
         assert_eq!((ids(&first.upserts), first.deletes.len()), (vec![1, 2, 3], 0));
-        assert!(rows.changes(&list, 4).upserts.is_empty(), "nothing changed");
+        assert!(rows.changes(&list, 4, &HashSet::new()).upserts.is_empty(), "nothing changed");
         list[1].model = Some("Passat".to_string());
         list.remove(0);
-        let second = rows.changes(&list, 4);
+        let second = rows.changes(&list, 4, &HashSet::new());
         assert_eq!((ids(&second.upserts), second.deletes), (vec![2], vec![1]));
         rows.forget();
-        assert_eq!(ids(&rows.changes(&list, 4).upserts), vec![2, 3], "after :clear every capture is written");
+        assert_eq!(ids(&rows.changes(&list, 4, &HashSet::new()).upserts), vec![2, 3], "after :clear every capture is written");
+    }
+
+    /// A capture held back (it waits for rtl_433) is not written, and a row it has already stays
+    /// as it is: neither updated nor deleted.
+    #[test]
+    fn a_held_capture_is_not_written_and_keeps_its_row() {
+        let mut rows = SavedRows::default();
+        let mut list: Vec<Capture> = (1..=3).map(full_capture).collect();
+        let first = rows.changes(&list, 4, &HashSet::from([3]));
+        assert_eq!((ids(&first.upserts), first.deletes.len()), (vec![1, 2], 0));
+        list[0].model = Some("Passat".to_string());
+        let second = rows.changes(&list, 4, &HashSet::from([1]));
+        assert_eq!((ids(&second.upserts), second.deletes), (vec![3], Vec::<u32>::new()), "#1 waits, its row stays");
+        assert_eq!(ids(&rows.changes(&list, 4, &HashSet::new()).upserts), vec![1], "let go, it is written");
+    }
+
+    /// The messages rtl_433 decoded from the captures the start does not offer come with the
+    /// offered ones (`[rtl433] one_per_device` counts their devices as stored).
+    #[test]
+    fn the_rtl433_messages_of_the_captures_not_offered_are_loaded() {
+        let dir = temp_dir("unoffered");
+        let paths = SessionPaths::in_dir(&dir);
+        let mut list: Vec<Capture> = (1..=4).map(full_capture).collect();
+        list[0].rtl433 = Some(sensor_outcome());
+        list[3].rtl433 = Some(sensor_outcome());
+        save_all(&paths, 0, &list, 5);
+        // A row older still whose fields are damaged is left out, not the restore.
+        let conn = Connection::open(&paths.db).unwrap();
+        conn.execute(
+            "INSERT INTO captures (key, id, timestamp, frequency, fields, pairs) VALUES (-1, 99, 'x', 433920000, '{bad \"rtl433\"', x'')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let s = startup(&paths, 2, 0, true).restore.expect("offered");
+        assert_eq!(ids(&s.captures), vec![3, 4]);
+        let models: Vec<&str> = s.unrestored_rtl433.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(models, ["Nexus-TH", "Nexus-TH"], "#1's two messages, not #4's (offered)");
+        assert!(startup(&paths, 2, 0, false).restore.expect("offered").unrestored_rtl433.is_empty(), "not asked for");
+        assert!(startup(&paths, 0, 0, true).restore.expect("offered").unrestored_rtl433.is_empty(), "all offered");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -971,7 +1057,7 @@ mod tests {
         let restored = vec![full_capture(4), full_capture(9)];
         // The second was #5 in its row: renumbered on restore, so it is written again.
         rows.restored(&restored, &[StoredRow { key: 1, id: 4 }, StoredRow { key: 2, id: 5 }]);
-        assert_eq!(ids(&rows.changes(&restored, 10).upserts), vec![9]);
+        assert_eq!(ids(&rows.changes(&restored, 10, &HashSet::new()).upserts), vec![9]);
     }
 
     #[test]
@@ -980,7 +1066,7 @@ mod tests {
         let paths = SessionPaths::in_dir(&dir);
         let mut list: Vec<Capture> = (1..=5).map(full_capture).collect();
         let mut w = SessionWriter::spawn(paths.clone(), &sqlite(3));
-        w.save(&list, 6);
+        w.save(&list, 6, &HashSet::new());
         // #1 lost its row to the limit; changed, it is saved again as the newest.
         list[0].model = Some("Passat".to_string());
         w.finish(Some((&list, 6)));
@@ -1000,8 +1086,8 @@ mod tests {
         let mut a = SessionWriter::spawn(paths.clone(), &sqlite(0));
         let mut b = SessionWriter::spawn(paths.clone(), &sqlite(0));
         let list: Vec<Capture> = (1..=3).map(full_capture).collect();
-        a.save(&list, 4);
-        b.save(&list, 4);
+        a.save(&list, 4, &HashSet::new());
+        b.save(&list, 4, &HashSet::new());
         a.finish(None);
         b.finish(None);
         let errors = [a.poll_errors(), b.poll_errors()].concat();
@@ -1023,13 +1109,13 @@ mod tests {
         let mut w = Writer::new(paths.clone(), 0);
         let mut rows = SavedRows::default();
         let mut list: Vec<Capture> = (1..=3).map(full_capture).collect();
-        w.run(vec![Job::Save(rows.changes(&list, 4))], &err_tx);
+        w.run(vec![Job::Save(rows.changes(&list, 4, &HashSet::new()))], &err_tx);
         assert_eq!(errors.try_iter().count(), 1);
         // The next batch holds only #4, and one capture left the list; the failed one comes along.
         fs::remove_dir_all(&paths.db).unwrap();
         list.remove(1);
         list.push(full_capture(4));
-        w.run(vec![Job::Save(rows.changes(&list, 5))], &err_tx);
+        w.run(vec![Job::Save(rows.changes(&list, 5, &HashSet::new()))], &err_tx);
         assert_eq!(errors.try_iter().count(), 0);
         assert_eq!(ids(&load(&paths, 0).captures), vec![1, 3, 4]);
         let _ = fs::remove_dir_all(&dir);
@@ -1054,14 +1140,14 @@ mod tests {
         v["captures"].as_array_mut().unwrap().push(serde_json::json!({"id": 9, "status": "Bogus", "frequency": 1}));
         fs::write(&paths.json, v.to_string()).unwrap();
 
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.writable && start.error.is_none(), "{:?}", start.error);
         let info = start.info.unwrap_or_default();
         assert!(info.contains("2 new capture(s)") && info.contains("1 unreadable"), "{info}");
         assert_eq!(ids(&start.restore.expect("offered").captures), vec![1, 2]);
         assert!(!paths.json.exists() && paths.json_migrated.exists());
         // The next start reads the database and imports nothing again.
-        let again = startup(&paths, 100, 0);
+        let again = startup(&paths, 100, 0, false);
         assert!(again.info.is_none());
         assert_eq!(again.restore.expect("offered").total, 2);
         let _ = fs::remove_dir_all(&dir);
@@ -1078,7 +1164,7 @@ mod tests {
         two.id = 7;
         fs::write(&paths.json, session_json(&[two, full_capture(3)], 8)).unwrap();
 
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         let info = start.info.unwrap_or_default();
         assert!(info.contains("1 new capture(s), 1 already in it"), "{info}");
         let loaded = start.restore.expect("offered");
@@ -1103,7 +1189,7 @@ mod tests {
         let paths = SessionPaths::in_dir(&dir);
         // Into a new database: both added, not one over the other.
         fs::write(&paths.json, session_json(&one_burst(), 3)).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert_eq!(ids(&start.restore.expect("offered").captures), vec![1, 2]);
 
         // Back from session.json (both edited, the second renumbered): each updates its own row.
@@ -1112,7 +1198,7 @@ mod tests {
         edited[1].model = Some("B".to_string());
         edited[1].id = 7;
         fs::write(&paths.json, session_json(&edited, 8)).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.info.unwrap_or_default().contains("0 new capture(s), 2 already in it"));
         let loaded = start.restore.expect("offered");
         assert_eq!(loaded.total, 2);
@@ -1128,7 +1214,7 @@ mod tests {
         fs::write(&paths.json_migrated, "earlier").unwrap();
         // Nothing the database lacks: removed, the earlier copy stays.
         fs::write(&paths.json, session_json(&[full_capture(1)], 2)).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.error.is_none(), "{:?}", start.error);
         assert!(!paths.json.exists());
         assert_eq!(fs::read_to_string(&paths.json_migrated).unwrap(), "earlier");
@@ -1136,7 +1222,7 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&session_json(&[full_capture(2)], 3)).unwrap();
         v["captures"].as_array_mut().unwrap().push(serde_json::json!({"id": 9, "status": "Bogus", "frequency": 1}));
         fs::write(&paths.json, v.to_string()).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.info.unwrap_or_default().contains("kept as session.json.migrated.2"));
         let second = dir.join("session.json.migrated.2");
         assert!(second.exists() && !paths.json.exists());
@@ -1152,7 +1238,7 @@ mod tests {
         let dir = temp_dir("jsonbad");
         let paths = SessionPaths::in_dir(&dir);
         fs::write(&paths.json, "garbage").unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.restore.is_none() && start.writable);
         assert!(start.error.unwrap_or_default().contains("kept as session.json.bak"));
         assert!(paths.json_backup.exists() && !paths.json.exists() && !paths.db.exists());
@@ -1165,7 +1251,7 @@ mod tests {
         let paths = SessionPaths::in_dir(&dir);
         let not_a_db = "this is not a database, and it is long enough to be read as a header ......";
         fs::write(&paths.db, not_a_db).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.restore.is_none() && start.writable);
         assert!(start.error.unwrap_or_default().contains("kept as session.db.bak"));
         assert!(paths.db_backup.exists() && !paths.db.exists());
@@ -1173,7 +1259,7 @@ mod tests {
         // A session.json waiting to move in goes into a new database.
         fs::write(&paths.db, not_a_db).unwrap();
         fs::write(&paths.json, session_json(&[full_capture(1)], 2)).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.writable);
         assert_eq!(ids(&start.restore.expect("offered").captures), vec![1]);
         assert!(!paths.json.exists() && paths.db.exists());
@@ -1193,14 +1279,14 @@ mod tests {
         let paths = SessionPaths::in_dir(&dir);
         save_all(&paths, 0, &[full_capture(1)], 2);
         Connection::open(&paths.db).unwrap().pragma_update(None, "user_version", 2).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(!start.writable && start.restore.is_none());
         assert!(start.error.unwrap_or_default().contains("newer KAT (format v2)"));
         assert!(paths.db.exists() && !paths.db_backup.exists());
 
         // A session.json is not moved into it: offered from the file, which stays.
         fs::write(&paths.json, session_json(&[full_capture(5)], 6)).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(!start.writable);
         let loaded = start.restore.expect("offered from session.json");
         assert_eq!((ids(&loaded.captures), loaded.origin), (vec![5], Origin::JsonFile));
@@ -1223,7 +1309,7 @@ mod tests {
         assert_eq!((ids(&loaded.captures), loaded.skipped, loaded.total), (vec![1], 1, 2));
         // Only unreadable ones: nothing to offer, and they stay.
         conn.execute("DELETE FROM captures WHERE id = 1", []).unwrap();
-        let start = startup(&paths, 100, 0);
+        let start = startup(&paths, 100, 0, false);
         assert!(start.restore.is_none());
         assert!(start.error.unwrap_or_default().contains("1 capture(s) this KAT cannot read"));
         assert_eq!(SessionDb::open(&paths.db, false).unwrap().unwrap().count().unwrap(), 1);
@@ -1251,12 +1337,12 @@ mod tests {
         let mut w = Writer::new(paths.clone(), 0);
         let mut rows = SavedRows::default();
         let t = Instant::now();
-        w.run(vec![Job::Save(rows.changes(&captures, 1001))], &err_tx);
+        w.run(vec![Job::Save(rows.changes(&captures, 1001, &HashSet::new()))], &err_tx);
         let write_all = t.elapsed();
         let mut more = captures.clone();
         more.push(full_capture(1001));
         let t = Instant::now();
-        w.run(vec![Job::Save(rows.changes(&more, 1002))], &err_tx);
+        w.run(vec![Job::Save(rows.changes(&more, 1002, &HashSet::new()))], &err_tx);
         let write_one = t.elapsed();
         assert_eq!(errors.try_iter().count(), 0);
         let size: u64 = with_journals(&paths.db).iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();

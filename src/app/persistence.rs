@@ -51,6 +51,7 @@ fn session_settings(config: &Config) -> SessionSettings {
         store: if config.session_db { Store::Sqlite } else { Store::Json },
         max_captures: config.max_captures,
         keep: config.session_keep,
+        rtl433_devices: config.rtl433_enabled && config.rtl433_one_per_device,
     }
 }
 
@@ -225,7 +226,15 @@ impl App {
         let copied = session_settings(&self.storage.config).store == Store::Json
             && s.origin == session::Origin::JsonFile;
         let rows = std::mem::take(&mut s.rows);
+        if self.stores_in_database(&s) {
+            // rtl_433 one_per_device: the devices of the captures left in session.db have theirs.
+            self.rtl433.remember_stored(&s.unrestored_rtl433);
+        }
         let added = session::restore_into(&mut self.captures, &mut self.next_capture_id, s);
+        // rtl_433 one_per_device: restored captures stay; captures that came in while the prompt
+        // waited are checked against them.
+        self.rtl433.restored(self.captures[self.captures.len() - added..].iter().map(|c| c.id));
+        self.rtl433.recheck(&mut self.captures);
         // Their rows in session.db: later changes update them, and a capture deleted from the
         // list deletes its row.
         if let Some(writer) = &mut self.session.writer {
@@ -266,6 +275,12 @@ impl App {
     /// [`session::decline`]); what the status line says about it. An error goes to the error line.
     fn decline_pending(&mut self) -> Option<String> {
         let s = self.session.pending_restore.take()?;
+        if self.stores_in_database(&s) {
+            // rtl_433 one_per_device: the declined captures stay in session.db, with the others.
+            let offered = s.captures.iter().filter_map(|c| c.rtl433.as_ref()).flat_map(|o| &o.messages);
+            self.rtl433.remember_stored(s.unrestored_rtl433.iter().chain(offered));
+            self.rtl433.recheck(&mut self.captures);
+        }
         let paths = self.session.paths.as_ref()?;
         match session::decline(paths, session_settings(&self.storage.config).store, s.origin) {
             Ok(message) => Some(message.to_string()),
@@ -275,6 +290,13 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Whether the session `s` came from is the one this run saves to: session.db, as the store.
+    fn stores_in_database(&self, s: &LoadedSession) -> bool {
+        s.origin == session::Origin::Database
+            && session_settings(&self.storage.config).store == Store::Sqlite
+            && self.session.writer.is_some()
     }
 
     /// Debounced autosave + writer error reporting.
@@ -297,10 +319,13 @@ impl App {
             ));
         }
         self.session.over_limit_noted = over_limit;
-        let fingerprint = session::fingerprint(&self.captures, self.next_capture_id);
+        // rtl_433 one_per_device: a capture waiting for rtl_433's answer is saved once it is known
+        // not to be a device's later capture.
+        let held = self.rtl433.held(&self.captures);
+        let fingerprint = session::fingerprint_holding(&self.captures, self.next_capture_id, &held);
         let now = Instant::now();
         if self.session.autosave.due(fingerprint, now) {
-            writer.save(&self.captures, self.next_capture_id);
+            writer.save(&self.captures, self.next_capture_id, &held);
             self.session.autosave.mark_written(fingerprint, now);
         }
     }
@@ -331,6 +356,7 @@ impl App {
         self.captures.clear();
         self.selected_capture = None;
         self.saved_fobs.forget_captures();
+        self.rtl433.forget_stored();
         self.close_analyze_view();
         self.close_compare_view();
         match (&mut self.session.writer, &self.session.paths) {

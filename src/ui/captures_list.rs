@@ -12,7 +12,7 @@ use crate::app::{App, Column, RadioState, Sort};
 use crate::capture::{Capture, CaptureStatus, KeyRecovery, ModulationType, Rtl433Outcome};
 use crate::classify::mapping::{class_of, DeviceClass};
 use crate::classify::rtl433::Message;
-use crate::classify::rules::Verdict;
+use crate::classify::rules::{noise_label, Verdict};
 use crate::protocols::hitag2_keys::{self, ShownKey};
 use crate::radio::hopper::format_mhz;
 use crate::saved_fobs::SavedFobMatch;
@@ -518,7 +518,7 @@ fn emulation_banner(code: &str) -> &'static str {
 }
 
 /// A message rtl_433 decoded, by its model and what tells its device from others of the model:
-/// "Nexus-TH id 185 ch 1".
+/// "Nexus-TH id 185 ch 1", and "(inverted)" when it was decoded from the inverted pulses.
 fn rtl433_device(message: &Message) -> String {
     let mut text = message.model.clone();
     for (key, short) in [("id", "id"), ("channel", "ch")] {
@@ -528,13 +528,17 @@ fn rtl433_device(message: &Message) -> String {
             None => {}
         }
     }
+    if message.inverted {
+        text.push_str(" (inverted)");
+    }
     text
 }
 
-/// The "rtl_433:" and "Sensor:" fields of an unknown capture: what rtl_433 decoded from it (the
-/// message the verdict names, else the first), and whether that makes it a sensor the list may
-/// hide, and why ([crate::classify::rules]).
-fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
+/// The "rtl_433:" and "Sensor:" fields of an unknown capture rtl_433 found something in, received
+/// with an SNR of `snr_db`: what it decoded (the message the verdict names, else the first) and
+/// what kind of device that is, and whether that makes it a sensor the list may hide, and why
+/// ([crate::classify::rules]). A label on noise ([noise_label]) says so and keeps nothing in view.
+fn rtl433_fields(outcome: &Rtl433Outcome, snr_db: Option<f32>) -> Vec<Field> {
     let dim = Style::default().fg(Color::DarkGray);
     let named = match outcome.hidden {
         Some(Verdict::Repeated(i) | Verdict::KnownDevice(i)) => i,
@@ -545,12 +549,17 @@ fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
         Some(message) => {
             let more = outcome.messages.len() - 1;
             let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-            Span::styled(format!("{}{more}", rtl433_device(message)), theme::TEXT)
+            let kind = class_of(&message.model).map_or("a model not in KAT's table", DeviceClass::label);
+            let noise = if noise_label(message, snr_db) { ", likely noise" } else { "" };
+            Span::styled(format!("{} — {kind}{noise}{more}", rtl433_device(message)), theme::TEXT)
         }
     };
     let not_hidden = || {
-        let classes: Vec<Option<DeviceClass>> = outcome.messages.iter().map(|m| class_of(&m.model)).collect();
-        if classes.contains(&None) {
+        let counted = outcome.messages.iter().filter(|m| !noise_label(m, snr_db));
+        let classes: Vec<Option<DeviceClass>> = counted.map(|m| class_of(&m.model)).collect();
+        if classes.is_empty() && !outcome.messages.is_empty() {
+            Some("no: a weak signal, and its decoder labels noise")
+        } else if classes.contains(&None) {
             Some("no: a model not in KAT's table")
         } else if classes.contains(&Some(DeviceClass::Remote)) {
             Some("no: a remote")
@@ -699,9 +708,10 @@ fn signal_detail_lines(
         max,
     ));
 
-    // What rtl_433 made of an unknown capture (config [rtl433]).
-    if let Some(outcome) = &capture.rtl433 {
-        lines.extend(detail_row(rtl433_fields(outcome), max));
+    // What rtl_433 found in an unknown capture (config [rtl433]); nothing for one it decoded
+    // nothing from, which stays plain Unknown.
+    if let Some(outcome) = capture.rtl433_found() {
+        lines.extend(detail_row(rtl433_fields(outcome, capture.snr_db()), max));
     }
 
     // The whole frame: a PSA frame's last 16 bits are in `data_extra` (issue #6: "only 8 of the
@@ -1020,27 +1030,45 @@ mod tests {
     fn the_rtl433_row_says_what_was_decoded_and_why_it_is_a_sensor_or_not() {
         let message = |model: &str, fields: serde_json::Value| {
             let serde_json::Value::Object(fields) = fields else { unreachable!("a JSON object") };
-            Message { protocol: 1, model: model.to_string(), fields }
+            Message { protocol: 1, model: model.to_string(), fields, inverted: false }
         };
         let nexus = message("Nexus-TH", serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}));
         let outcome = |messages: Vec<Message>, hidden| Rtl433Outcome { messages, hidden };
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))))),
-            "rtl_433: Nexus-TH id 185 ch 1 (+1 more) | Sensor: yes: repeated in the capture"
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))), None)),
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: yes: repeated in the capture"
         );
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))))),
+            fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))), None)),
             "rtl_433: nothing decoded | Sensor: yes: other path of #07"
         );
-        assert_eq!(fields_text(&rtl433_fields(&outcome(Vec::new(), None))), "rtl_433: nothing decoded");
+        assert_eq!(fields_text(&rtl433_fields(&outcome(Vec::new(), None), None)), "rtl_433: nothing decoded");
         let remote = message("Generic-Remote", serde_json::json!({"id": "0x1234", "cmd": 8}));
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![remote], None))),
-            "rtl_433: Generic-Remote id 0x1234 | Sensor: no: a remote"
+            fields_text(&rtl433_fields(&outcome(vec![remote], None), None)),
+            "rtl_433: Generic-Remote id 0x1234 — remote | Sensor: no: a remote"
         );
         assert_eq!(
-            fields_text(&rtl433_fields(&outcome(vec![nexus], None))),
-            "rtl_433: Nexus-TH id 185 ch 1 | Sensor: not confirmed (once, not repeated)"
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone()], None), None)),
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor | Sensor: not confirmed (once, not repeated)"
+        );
+        // A label on noise: weak, and of a model whose decoder labels noise.
+        let interlogix = message("Interlogix-Security", serde_json::json!({"id": "830808"}));
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![interlogix.clone()], None), Some(3.2))),
+            "rtl_433: Interlogix-Security id 830808 — alarm system device, likely noise | Sensor: no: a weak signal, and its decoder labels noise"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![interlogix.clone()], None), Some(12.0))),
+            "rtl_433: Interlogix-Security id 830808 — alarm system device | Sensor: no: an alarm system device"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), interlogix], None), Some(3.2))),
+            "rtl_433: Nexus-TH id 185 ch 1 — sensor (+1 more) | Sensor: not confirmed (once, not repeated)"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![Message { inverted: true, ..nexus }], None), Some(3.2))),
+            "rtl_433: Nexus-TH id 185 ch 1 (inverted) — sensor | Sensor: not confirmed (once, not repeated)"
         );
     }
 
@@ -1050,7 +1078,7 @@ mod tests {
     fn a_sensor_row_is_dimmed() {
         use ratatui::{backend::TestBackend, Terminal};
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185}) else { unreachable!("a JSON object") };
-        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone() };
+        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone(), inverted: false };
         // The colour the Time column's text is drawn in.
         let colour = |capture: &Capture| {
             let cell = table_cell(Col::Time, &row_text(capture, false), capture, 12);

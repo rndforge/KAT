@@ -1,6 +1,6 @@
 //! The classifier job: one background thread that opens rtl_433 ([Rtl433::open]), then runs it on
-//! each capture it is given ([Rtl433::decode]) and judges the messages ([judge]) with one
-//! [SightingLog] for all of them. Requests are handled in the order they were sent; the answers
+//! each capture it is given, on its pulses and on them inverted ([decode]), and judges the messages
+//! ([judge]) with one [SightingLog] for all of them. Requests are handled in the order they were sent; the answers
 //! come back as [Event]s, which the app picks up without waiting ([Classifier::try_event]).
 //!
 //! Dropping the [Classifier] ends the thread once it has an answer it cannot send: requests already
@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
 use super::rtl433::{Message, Rtl433, Version};
-use super::rules::{judge, SightingLog, Verdict};
+use super::rules::{judge, noise_prone, SightingLog, Verdict};
 
 /// What the job answers.
 #[derive(Debug)]
@@ -32,8 +32,8 @@ pub enum Event {
 }
 
 enum Request {
-    Classify { id: u32, at: DateTime<Utc>, ook: String },
-    Seen { at: DateTime<Utc>, messages: Vec<Message> },
+    Classify { id: u32, at: DateTime<Utc>, snr_db: Option<f32>, ook: String, inverted: String },
+    Seen { at: DateTime<Utc>, snr_db: Option<f32>, messages: Vec<Message> },
 }
 
 /// The app's end of the classifier job.
@@ -54,15 +54,17 @@ impl Classifier {
         Ok(Self { requests, events })
     }
 
-    /// Run rtl_433 on a capture received at `at`, as pulse data ([super::ook::to_ook]).
-    pub fn classify(&self, id: u32, at: DateTime<Utc>, ook: String) -> Result<()> {
-        self.send(Request::Classify { id, at, ook })
+    /// Run rtl_433 on a capture received at `at` with an SNR of `snr_db` (None: not measured): on
+    /// its pulse data ([super::ook::to_ook]) and on its inverted pulse data
+    /// ([super::ook::to_ook_inverted]; empty: none), see [decode].
+    pub fn classify(&self, id: u32, at: DateTime<Utc>, snr_db: Option<f32>, ook: String, inverted: String) -> Result<()> {
+        self.send(Request::Classify { id, at, snr_db, ook, inverted })
     }
 
     /// Record the devices of a capture classified before (by an earlier run of KAT), for the
     /// Known device rule; nothing is answered.
-    pub fn seen(&self, at: DateTime<Utc>, messages: Vec<Message>) -> Result<()> {
-        self.send(Request::Seen { at, messages })
+    pub fn seen(&self, at: DateTime<Utc>, snr_db: Option<f32>, messages: Vec<Message>) -> Result<()> {
+        self.send(Request::Seen { at, snr_db, messages })
     }
 
     /// The next answer, if there is one.
@@ -101,13 +103,13 @@ fn run(program: &std::path::Path, requests: &Receiver<Request>, events: &Sender<
     let mut log = SightingLog::new();
     for request in requests {
         let event = match request {
-            Request::Seen { at, messages } => {
-                log.sight(&messages, at);
+            Request::Seen { at, snr_db, messages } => {
+                log.sight(&messages, at, snr_db);
                 continue;
             }
-            Request::Classify { id, at, ook } => {
-                let result = rtl433.decode(&ook).map_err(|e| format!("{e:#}")).map(|messages| {
-                    let verdict = judge(&messages, at, &mut log);
+            Request::Classify { id, at, snr_db, ook, inverted } => {
+                let result = decode(&rtl433, &ook, &inverted).map_err(|e| format!("{e:#}")).map(|messages| {
+                    let verdict = judge(&messages, at, snr_db, &mut log);
                     (messages, verdict)
                 });
                 Event::Classified { id, result }
@@ -117,6 +119,20 @@ fn run(program: &std::path::Path, requests: &Receiver<Request>, events: &Sender<
             return;
         }
     }
+}
+
+/// rtl_433's messages for a capture: those of its pulse data `ook`, then those of its inverted
+/// pulse data ([Message::inverted]) but for models whose decoders label noise ([noise_prone]):
+/// in a night of live data the inverted pulses gave 103 messages of sensors that were there, and
+/// 161 labels on noise, 160 of them of those models.
+fn decode(rtl433: &Rtl433, ook: &str, inverted: &str) -> Result<Vec<Message>> {
+    let mut messages = rtl433.decode(ook)?;
+    if !inverted.is_empty() {
+        let swapped = rtl433.decode(inverted).context("on the inverted pulses")?;
+        let kept = swapped.into_iter().filter(|m| !noise_prone(&m.model));
+        messages.extend(kept.map(|m| Message { inverted: true, ..m }));
+    }
+    Ok(messages)
 }
 
 #[cfg(test)]
@@ -156,7 +172,7 @@ mod tests {
         let classifier = Classifier::start(testdata("fake-rtl_433-ok")).expect("the thread starts");
         assert!(matches!(next(&classifier), Event::Ready(v) if v == Version { year: 25, month: 12 }));
         for (id, at) in [(1, 0), (2, 30), (3, 60)] {
-            classifier.classify(id, t(at), String::new()).expect("the job runs");
+            classifier.classify(id, t(at), None, String::new(), String::new()).expect("the job runs");
         }
         let mut verdicts = Vec::new();
         for want in [1, 2, 3] {
@@ -173,12 +189,12 @@ mod tests {
     fn earlier_sightings_count_for_the_known_device_rule() {
         let classifier = Classifier::start(testdata("fake-rtl_433-ok")).expect("the thread starts");
         assert!(matches!(next(&classifier), Event::Ready(_)));
-        let earlier = match classifier.classify(1, t(0), String::new()).map(|()| next(&classifier)) {
+        let earlier = match classifier.classify(1, t(0), None, String::new(), String::new()).map(|()| next(&classifier)) {
             Ok(Event::Classified { result: Ok((messages, _)), .. }) => messages,
             other => panic!("an answer, not {other:?}"),
         };
-        classifier.seen(t(30), earlier).expect("the job runs");
-        classifier.classify(2, t(60), String::new()).expect("the job runs");
+        classifier.seen(t(30), None, earlier).expect("the job runs");
+        classifier.classify(2, t(60), None, String::new(), String::new()).expect("the job runs");
         let Event::Classified { id: 2, result: Ok((_, verdict)) } = next(&classifier) else { panic!("an answer") };
         assert_eq!(verdict, Some(Verdict::KnownDevice(0)));
     }
@@ -188,11 +204,35 @@ mod tests {
     fn a_failed_decode_is_answered_for_its_capture_and_the_job_goes_on() {
         let classifier = Classifier::start(testdata("fake-rtl_433-fails-on-mark")).expect("the thread starts");
         assert!(matches!(next(&classifier), Event::Ready(_)));
-        classifier.classify(1, t(0), "FAIL\n".to_string()).expect("the job runs");
-        classifier.classify(2, t(30), String::new()).expect("the job runs");
+        classifier.classify(1, t(0), None, "FAIL\n".to_string(), String::new()).expect("the job runs");
+        classifier.classify(2, t(30), None, String::new(), String::new()).expect("the job runs");
         let Event::Classified { id: 1, result: Err(why) } = next(&classifier) else { panic!("a failure for 1") };
         assert!(why.contains("fake decode failure"), "{why}");
         let Event::Classified { id: 2, result: Ok((messages, None)) } = next(&classifier) else { panic!("an answer for 2") };
         assert_eq!(messages.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_decode_of_the_inverted_pulses_fails_the_capture() {
+        let classifier = Classifier::start(testdata("fake-rtl_433-fails-on-mark")).expect("the thread starts");
+        assert!(matches!(next(&classifier), Event::Ready(_)));
+        classifier.classify(1, t(0), None, String::new(), "FAIL\n".to_string()).expect("the job runs");
+        let Event::Classified { id: 1, result: Err(why) } = next(&classifier) else { panic!("a failure for 1") };
+        assert!(why.contains("on the inverted pulses") && why.contains("fake decode failure"), "{why}");
+    }
+
+    /// The inverted pulses' messages follow the others, marked, without those of models whose
+    /// decoders label noise. Decoded both ways, a message is not repeated.
+    #[cfg(unix)]
+    #[test]
+    fn the_inverted_pulses_messages_follow_without_labels_on_noise() {
+        let classifier = Classifier::start(testdata("fake-rtl_433-noise-on-mark")).expect("the thread starts");
+        assert!(matches!(next(&classifier), Event::Ready(_)));
+        classifier.classify(1, t(0), None, "NOISE\n".to_string(), "NOISE\n".to_string()).expect("the job runs");
+        let Event::Classified { id: 1, result: Ok((messages, verdict)) } = next(&classifier) else { panic!("an answer") };
+        let found: Vec<(&str, bool)> = messages.iter().map(|m| (m.model.as_str(), m.inverted)).collect();
+        assert_eq!(found, [("Interlogix-Security", false), ("inFactory-TH", false), ("inFactory-TH", true)]);
+        assert_eq!(verdict, None);
     }
 }

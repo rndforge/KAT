@@ -69,6 +69,9 @@ pub struct SessionSettings {
     pub max_captures: usize,
     /// session.db: the captures it keeps (0 = all).
     pub keep: usize,
+    /// session.db: read rtl_433's messages of the captures the start does not offer
+    /// ([LoadedSession::unrestored_rtl433]; for `[rtl433] one_per_device`).
+    pub rtl433_devices: bool,
 }
 
 impl SessionSettings {
@@ -195,6 +198,10 @@ pub struct LoadedSession {
     pub rows: Vec<StoredRow>,
     /// Captures saved in all, also those not to be restored (beyond `max_captures`).
     pub total: usize,
+    /// rtl_433's messages of the session.db captures not offered (older than the newest
+    /// `max_captures`): with `[rtl433] one_per_device` their devices have their capture there.
+    /// Empty for a session.json, which offers all it holds.
+    pub unrestored_rtl433: Vec<crate::classify::rtl433::Message>,
 }
 
 impl LoadedSession {
@@ -271,6 +278,7 @@ fn finish_load(read: ReadSession) -> LoadedSession {
         skipped,
         rows: Vec::new(),
         total,
+        unrestored_rtl433: Vec::new(),
     }
 }
 
@@ -314,7 +322,7 @@ pub(crate) fn kept_as(moved: io::Result<()>, name: &str) -> String {
 pub fn startup(paths: &SessionPaths, settings: &SessionSettings) -> Startup {
     match settings.store {
         Store::Json => json::startup(paths, settings.max_captures),
-        Store::Sqlite => db::startup(paths, settings.max_captures, settings.keep),
+        Store::Sqlite => db::startup(paths, settings.max_captures, settings.keep, settings.rtl433_devices),
     }
 }
 
@@ -343,7 +351,10 @@ pub fn decline_hint(store: Store, origin: Origin) -> &'static str {
 /// and move `next_capture_id` past every id. Returns how many captures were added (the last ones
 /// of `captures`).
 pub fn restore_into(captures: &mut Vec<Capture>, next_capture_id: &mut u32, session: LoadedSession) -> usize {
-    let mut taken: HashSet<u32> = captures.iter().map(|c| c.id).collect();
+    // An id issued this run (below `next_capture_id`) is taken even when its capture is gone
+    // (deleted, or dropped by rtl_433's one_per_device): rtl_433's job and the undo know captures by
+    // id, so a restored capture under that id would be mistaken for it.
+    let mut taken: HashSet<u32> = captures.iter().map(|c| c.id).chain(1..*next_capture_id).collect();
     let mut next = (*next_capture_id)
         .max(session.next_capture_id)
         .max(captures.iter().chain(&session.captures).map(|c| c.id).max().unwrap_or(0).saturating_add(1))
@@ -389,6 +400,21 @@ pub fn capture_fingerprint(c: &Capture) -> u64 {
     c.key_recovery.hash(&mut h);
     // rtl_433's outcome comes after the capture, from the classifier job.
     c.rtl433.as_ref().map(|o| (o.messages.len(), o.hidden)).hash(&mut h);
+    h.finish()
+}
+
+/// [fingerprint], and which captures are `held` back from the save ([SessionWriter::save]): one
+/// let go is saved with the next autosave. Holding none, it is [fingerprint].
+pub fn fingerprint_holding(captures: &[Capture], next_capture_id: u32, held: &HashSet<u32>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if held.is_empty() {
+        return fingerprint(captures, next_capture_id);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint(captures, next_capture_id).hash(&mut h);
+    let mut ids: Vec<u32> = held.iter().copied().collect();
+    ids.sort_unstable();
+    ids.hash(&mut h);
     h.finish()
 }
 
@@ -516,13 +542,14 @@ impl SessionWriter {
         }
     }
 
-    /// Queue a save of the list.
-    pub fn save(&mut self, captures: &[Capture], next_capture_id: u32) {
+    /// Queue a save of the list, leaving out the captures `held` back (they wait for rtl_433,
+    /// `[rtl433] one_per_device`; a row one already has in session.db stays as it is).
+    pub fn save(&mut self, captures: &[Capture], next_capture_id: u32, held: &HashSet<u32>) {
         let sent = match &mut self.backend {
             Backend::Json { tx, max_captures } => {
-                send(tx, json::Job::Save(json::SessionSnapshot::new(captures, next_capture_id, *max_captures)))
+                send(tx, json::Job::Save(json::SessionSnapshot::new(captures, next_capture_id, *max_captures, held)))
             }
-            Backend::Sqlite { tx, rows } => send(tx, db::Job::Save(rows.changes(captures, next_capture_id))),
+            Backend::Sqlite { tx, rows } => send(tx, db::Job::Save(rows.changes(captures, next_capture_id, held))),
         };
         self.note_sent(sent);
     }
@@ -573,8 +600,9 @@ impl SessionWriter {
 
     /// Queue a last save of the list (if any), then wait until every queued job is done.
     pub fn finish(&mut self, last: Option<(&[Capture], u32)>) {
+        // Everything, also what waits for rtl_433: its answer will not come any more.
         if let Some((captures, next_capture_id)) = last {
-            self.save(captures, next_capture_id);
+            self.save(captures, next_capture_id, &HashSet::new());
         }
         match &mut self.backend {
             Backend::Json { tx, .. } => *tx = None,
@@ -649,7 +677,7 @@ pub(crate) mod test_support {
         let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}) else {
             unreachable!("a JSON object")
         };
-        let message = crate::classify::rtl433::Message { protocol: 19, model: "Nexus-TH".to_string(), fields };
+        let message = crate::classify::rtl433::Message { protocol: 19, model: "Nexus-TH".to_string(), fields, inverted: false };
         crate::capture::Rtl433Outcome {
             messages: vec![message.clone(), message],
             hidden: Some(crate::classify::rules::Verdict::Repeated(0)),
@@ -674,7 +702,7 @@ pub(crate) mod test_support {
     }
 
     pub fn settings(store: Store) -> SessionSettings {
-        SessionSettings { store, max_captures: 100, keep: 0 }
+        SessionSettings { store, max_captures: 100, keep: 0, rtl433_devices: false }
     }
 }
 
@@ -685,12 +713,24 @@ mod tests {
 
     #[test]
     fn restore_into_a_non_empty_list_keeps_ids_unique() {
-        let loaded = json::parse_session(&session_json(&[full_capture(1), full_capture(2)], 3)).unwrap();
-        let mut list = vec![full_capture(2)];
-        let mut next = 3;
+        let loaded = json::parse_session(&session_json(&[full_capture(1), full_capture(4)], 5)).unwrap();
+        let mut list = vec![full_capture(1)];
+        let mut next = 2;
         assert_eq!(restore_into(&mut list, &mut next, loaded), 2);
-        assert_eq!(ids(&list), vec![2, 1, 3]);
-        assert_eq!(next, 4);
+        assert_eq!(ids(&list), vec![1, 5, 4]);
+        assert_eq!(next, 6);
+    }
+
+    /// An id issued this run is not given to a restored capture even when its capture is gone
+    /// (rtl_433's one_per_device dropped it while the prompt waited): the job still knows it.
+    #[test]
+    fn an_id_issued_this_run_stays_taken() {
+        let loaded = json::parse_session(&session_json(&(1..=3).map(full_capture).collect::<Vec<_>>(), 4)).unwrap();
+        let mut list = Vec::new();
+        let mut next = 3;
+        restore_into(&mut list, &mut next, loaded);
+        assert_eq!(ids(&list), vec![4, 5, 3]);
+        assert_eq!(next, 6);
     }
 
     #[test]
@@ -700,14 +740,14 @@ mod tests {
         let mut copy = full_capture(1);
         copy.rtl433 = Some(crate::capture::Rtl433Outcome { messages: Vec::new(), hidden: Some(Verdict::CopyOf(2)) });
         let loaded = json::parse_session(&session_json(&[copy, original], 3)).unwrap();
-        let mut list = vec![full_capture(2)];
+        let mut list = vec![full_capture(1), full_capture(2)];
         let mut next = 3;
 
         restore_into(&mut list, &mut next, loaded);
 
-        // The restored #2 became #3; the copy names it, not the #2 that was in the list.
-        assert_eq!(ids(&list), vec![2, 1, 3]);
-        assert_eq!(list[1].rtl433.as_ref().and_then(|o| o.hidden), Some(Verdict::CopyOf(3)));
+        // The restored #2 became #4; the copy (#1, now #3) names it, not the #2 that was in the list.
+        assert_eq!(ids(&list), vec![1, 2, 3, 4]);
+        assert_eq!(list[2].rtl433.as_ref().and_then(|o| o.hidden), Some(Verdict::CopyOf(4)));
     }
 
     #[test]
@@ -729,6 +769,17 @@ mod tests {
         let s = s.newest(2);
         assert_eq!(ids(&s.captures), vec![3, 4]);
         assert_eq!(s.rows.iter().map(|r| r.key).collect::<Vec<_>>(), vec![30, 40]);
+    }
+
+    /// Holding none it is the plain fingerprint (no extra save at the start); which captures are
+    /// held changes it, so one let go is saved.
+    #[test]
+    fn the_held_captures_count_for_the_fingerprint() {
+        let captures: Vec<Capture> = (1..=3).map(full_capture).collect();
+        assert_eq!(fingerprint_holding(&captures, 4, &HashSet::new()), fingerprint(&captures, 4));
+        let one = fingerprint_holding(&captures, 4, &HashSet::from([3]));
+        assert_ne!(one, fingerprint(&captures, 4));
+        assert_ne!(one, fingerprint_holding(&captures, 4, &HashSet::from([2])));
     }
 
     #[test]
