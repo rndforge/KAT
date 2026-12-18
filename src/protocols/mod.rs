@@ -1184,7 +1184,7 @@ impl ProtocolRegistry {
             // burst when it ends and wants a lead, a sync and an exact length up to the burst's end.
             // Kia Mobis: 195/390 µs FSK Manchester, 6+ ones, 0x6AC2, 72 bits.
             Box::new(kia_mobis::KiaMobisDecoder::new()),
-            // Kia Denso: 175/350 µs FSK Manchester, the lead 0xFF935, 112 bits, and the same again.
+            // Kia Denso: 175/350 µs FSK Manchester, the 19-bit lead 0x7FC9A, 112 bits, and the same again.
             Box::new(kia_denso::KiaDensoDecoder::new()),
             // Kia Forte: 490/980 µs FSK Manchester, 88 bits behind zeros, the same in two bursts.
             Box::new(kia_forte::KiaForteDecoder::new()),
