@@ -111,6 +111,12 @@ struct CliOptions {
     freq: Option<u32>,
     /// Its sample rate (`--rate`, e.g. 2M, 2.4M, 2048000)
     rate: Option<u32>,
+    /// Raw IQ sample format for a `--decode` input with no recognizable extension (stdin, a pipe
+    /// or a FIFO): `--iq-format cs8|cu8|cs16|cf32`.
+    iq_format: Option<radio::dsp::IqFormat>,
+    /// Shell command whose stdout is streamed into the TUI as raw IQ (`--iq-cmd '<cmd>'`); needs
+    /// `--iq-format`. An alternative to a FIFO for live or remote sources, e.g. `ssh iq`.
+    iq_cmd: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -133,7 +139,8 @@ enum CliAction {
 }
 
 const USAGE: &str = "Usage: kat [--iq <file> [--freq <MHz|Hz>] [--rate <S/s>]]
-       kat --decode <file|dir>... [--freq <MHz|Hz>] [--rate <S/s>] [--all] [--verbose]
+       kat --iq-cmd <command> --iq-format <fmt> [--freq <MHz|Hz>] [--rate <S/s>]
+       kat --decode <file|dir|->... [--iq-format <fmt>] [--freq <MHz|Hz>] [--rate <S/s>] [--all] [--verbose]
        kat --keeloq-bf <file|dir>... [--type auto|6|7|8] [--save] [--freq <MHz|Hz>] [--rate <S/s>]
        kat --jlr-recover <file|dir>... [--save] [--show] [--freq <MHz|Hz>] [--rate <S/s>]
        kat --faac-seed-bf <file|dir>... [--save] [--show] [--freq <MHz|Hz>] [--rate <S/s>]
@@ -142,13 +149,24 @@ const USAGE: &str = "Usage: kat [--iq <file> [--freq <MHz|Hz>] [--rate <S/s>]]
 
   --iq <file>     Decode an IQ recording at startup, with or without a radio attached:
                   .cs8 (hackrf_transfer), .cu8 (rtl_sdr / rtl_433), .cf32 (GNU Radio, URH),
-                  .C8 / .C16 (PortaPack; its .TXT beside the file gives frequency and rate)
+                  .C8 / .C16 (PortaPack; its .TXT beside the file gives frequency and rate).
+                  A named FIFO works too (feed it a live stream); give --freq and --rate.
+  --iq-cmd <cmd>  Open the TUI reading a live raw-IQ stream from a command's stdout, run through
+                  sh -c (an alternative to a FIFO for remote or live sources). Needs --iq-format
+                  (no extension to detect) plus --freq / --rate (defaults 433.92 MHz, 2 MS/s). The
+                  command is stopped on :iq stop and when KAT exits. Example:
+                  kat --iq-cmd 'ssh host hackrf_transfer -r - -f 433920000 -s 2000000' --iq-format cs8
   -d, --decode <p>...
                   Decode files without the TUI and print one line per distinct decode:
                   Flipper .sub (RAW or key files) and IQ recordings; directories are searched
-                  recursively (.fob files open in the app with :load). --all prints every
-                  decode in stream order; -v, --verbose also prints each IQ burst and its
-                  pulses to stderr.
+                  recursively (.fob files open in the app with :load). A path of - reads from
+                  stdin (pipe one in; a FIFO or /dev/stdin works too): a .sub by default, or raw
+                  IQ with --iq-format. --all prints every decode in stream order; -v, --verbose
+                  also prints each IQ burst and its pulses to stderr.
+  --iq-format <f> Read the --decode input as a raw IQ stream of this format, for stdin, a pipe or
+                  a FIFO (no extension to detect): cs8 (/.c8), cu8, cs16 (/.c16), cf32. Give
+                  --freq and --rate too (defaults: 433.92 MHz, 2 MS/s). Example:
+                  hackrf_transfer -r - -f 433920000 -s 2000000 | kat --decode - --iq-format cs8
   --keeloq-bf <p>...
                   Recover the manufacturer key of a \"magic serial\" KeeLoq remote (Flipper-ARF's
                   KeeLoq Decrypt) from two or more captures of it (.sub or IQ files).
@@ -246,8 +264,9 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
             },
         };
         // Paths after --decode / --keeloq-bf / --emit-next / --jlr-recover (up to the next flag).
+        // A lone "-" is a path (stdin for --decode), not a flag; real flags still end the list.
         if let Some(paths) = decode.as_mut().or(keeloq_bf.as_mut()).or(emit_next.as_mut()).or(jlr_recover.as_mut()).or(faac_seed.as_mut()) {
-            if !arg.starts_with('-') {
+            if arg == "-" || !arg.starts_with('-') {
                 paths.push(std::path::PathBuf::from(arg));
                 continue;
             }
@@ -267,6 +286,13 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
                     return Err(format!("--iq {v}: not an IQ recording ({}); {}", radio::iq_file::IQ_EXTENSIONS, file_hint(&v)));
                 }
                 opts.iq = Some(std::path::PathBuf::from(v));
+            }
+            "--iq-cmd" => {
+                let v = flag_value(inline, &mut it, "--iq-cmd")?;
+                if v.trim().is_empty() {
+                    return Err("--iq-cmd needs a command".to_string());
+                }
+                opts.iq_cmd = Some(v);
             }
             "-d" | "--decode" => {
                 let paths = decode.get_or_insert_with(Vec::new);
@@ -325,6 +351,13 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
                     .ok_or(format!("invalid sample rate: {v} (200k to 40M S/s, e.g. 2M, 2.4M, 250k, 2048000)"))?;
                 opts.rate = Some(rate);
             }
+            "--iq-format" => {
+                let v = flag_value(inline, &mut it, "--iq-format")?;
+                opts.iq_format = Some(
+                    radio::dsp::IqFormat::from_extension(&v)
+                        .ok_or(format!("invalid --iq-format: {v} (cs8, cu8, cs16, cf32)"))?,
+                );
+            }
             other if !other.starts_with('-') => {
                 return Err(format!("unexpected argument {other}: {}", file_hint(other)));
             }
@@ -336,8 +369,8 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
             return Err("--keeloq-bf needs at least one file or directory".to_string());
         }
         // --jlr-recover too: its paths went into this list and the JLR search was dropped.
-        if decode.is_some() || jlr_recover.is_some() || opts.iq.is_some() || all || verbose {
-            return Err("--keeloq-bf cannot be combined with --decode, --jlr-recover, --iq, --all or --verbose".to_string());
+        if decode.is_some() || jlr_recover.is_some() || opts.iq.is_some() || opts.iq_cmd.is_some() || all || verbose {
+            return Err("--keeloq-bf cannot be combined with --decode, --jlr-recover, --iq, --iq-cmd, --all or --verbose".to_string());
         }
         if show {
             return Err("--show is a --jlr-recover option".to_string());
@@ -349,8 +382,8 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
         if paths.is_empty() {
             return Err("--emit-next needs at least one .sub file".to_string());
         }
-        if decode.is_some() || jlr_recover.is_some() || opts.iq.is_some() || all || verbose || bf_types.is_some() || save || show {
-            return Err("--emit-next cannot be combined with --decode, --jlr-recover, --iq, --all, --verbose, --type, --save or --show".to_string());
+        if decode.is_some() || jlr_recover.is_some() || opts.iq.is_some() || opts.iq_cmd.is_some() || all || verbose || bf_types.is_some() || save || show {
+            return Err("--emit-next cannot be combined with --decode, --jlr-recover, --iq, --iq-cmd, --all, --verbose, --type, --save or --show".to_string());
         }
         return Ok(CliAction::EmitNext(headless::EmitNextOptions {
             paths,
@@ -377,8 +410,8 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
         if paths.is_empty() {
             return Err("--jlr-recover needs at least one file or directory".to_string());
         }
-        if decode.is_some() || opts.iq.is_some() || all || verbose || bf_types.is_some() {
-            return Err("--jlr-recover cannot be combined with --decode, --iq, --all, --verbose or --type".to_string());
+        if decode.is_some() || opts.iq.is_some() || opts.iq_cmd.is_some() || all || verbose || bf_types.is_some() {
+            return Err("--jlr-recover cannot be combined with --decode, --iq, --iq-cmd, --all, --verbose or --type".to_string());
         }
         return Ok(CliAction::JlrRecover(headless::JlrRecoverOptions { paths, freq: opts.freq, rate: opts.rate, save, show }));
     }
@@ -392,16 +425,25 @@ fn parse_args<A: Into<std::ffi::OsString>>(args: impl IntoIterator<Item = A>) ->
         if paths.is_empty() {
             return Err("--decode needs at least one file or directory".to_string());
         }
-        if opts.iq.is_some() {
-            return Err("--iq and --decode cannot be combined".to_string());
+        if opts.iq.is_some() || opts.iq_cmd.is_some() {
+            return Err("--iq / --iq-cmd and --decode cannot be combined".to_string());
         }
-        return Ok(CliAction::Decode(headless::DecodeOptions { paths, freq: opts.freq, rate: opts.rate, all, verbose }));
+        return Ok(CliAction::Decode(headless::DecodeOptions { paths, freq: opts.freq, rate: opts.rate, iq_format: opts.iq_format, all, verbose }));
     }
     if all || verbose {
         return Err("--all and --verbose are --decode options".to_string());
     }
-    if opts.iq.is_none() && (opts.freq.is_some() || opts.rate.is_some()) {
-        return Err("--freq and --rate describe the --iq recording".to_string());
+    if opts.iq.is_some() && opts.iq_cmd.is_some() {
+        return Err("--iq and --iq-cmd cannot be combined".to_string());
+    }
+    if opts.iq_cmd.is_some() && opts.iq_format.is_none() {
+        return Err("--iq-cmd needs --iq-format (a command stream has no extension to detect): cs8, cu8, cs16 or cf32".to_string());
+    }
+    if opts.iq_format.is_some() && opts.iq_cmd.is_none() {
+        return Err("--iq-format is a --decode or --iq-cmd option (raw IQ with no extension to detect)".to_string());
+    }
+    if opts.iq.is_none() && opts.iq_cmd.is_none() && (opts.freq.is_some() || opts.rate.is_some()) {
+        return Err("--freq and --rate describe the --iq recording or --iq-cmd stream".to_string());
     }
     Ok(CliAction::Run(opts))
 }
@@ -468,7 +510,9 @@ fn main() -> Result<()> {
         }
     };
     if let Some(path) = &cli.iq {
-        if !path.is_file() {
+        // Accept a FIFO or any other non-directory path, not only a regular file, so a live stream
+        // can be fed in through a named FIFO (`kat --iq /tmp/iq.cs8`).
+        if path.is_dir() || !path.exists() {
             eprintln!("kat: --iq {}: no such file", path.display());
             std::process::exit(2);
         }
@@ -536,6 +580,21 @@ fn main() -> Result<()> {
             app.input_mode = app.next_startup_mode();
         }
         app.start_iq_file(path, cli.freq, cli.rate);
+    }
+    if let Some(command) = cli.iq_cmd {
+        // A command stream needs no radio, like a file.
+        if app.input_mode == InputMode::HackRfNotDetected {
+            app.input_mode = app.next_startup_mode();
+        }
+        // parse_args guarantees --iq-format accompanies --iq-cmd; fail loudly if that ever breaks.
+        let format = match cli.iq_format {
+            Some(f) => f,
+            None => {
+                eprintln!("kat: internal error: --iq-cmd without --iq-format");
+                std::process::exit(2);
+            }
+        };
+        app.start_iq_command(command, format, cli.freq, cli.rate);
     }
     // What an earlier update left beside the binary, and whether a newer KAT is out (in the
     // background, unless config.ini's update_check is off; src/update.rs).
@@ -914,6 +973,8 @@ mod cli_tests {
                 iq: Some("fob.cu8".into()),
                 freq: Some(433_920_000),
                 rate: Some(2_400_000),
+                iq_format: None,
+                iq_cmd: None,
             }))
         );
         assert_eq!(parse_args(args(&["--help"])), Ok(CliAction::Help));
@@ -926,12 +987,35 @@ mod cli_tests {
     }
 
     #[test]
+    fn parses_iq_cmd_options() {
+        // --iq-cmd carries the shell command and keeps freq/rate/format for the stream.
+        assert_eq!(
+            parse_args(args(&["--iq-cmd", "ssh iq", "--iq-format", "cs8", "--freq", "433.92", "--rate=2M"])),
+            Ok(CliAction::Run(CliOptions {
+                iq: None,
+                freq: Some(433_920_000),
+                rate: Some(2_000_000),
+                iq_format: Some(radio::dsp::IqFormat::Cs8),
+                iq_cmd: Some("ssh iq".to_string()),
+            }))
+        );
+        // --iq-cmd needs --iq-format (no extension to detect).
+        assert!(parse_args(args(&["--iq-cmd", "ssh iq"])).unwrap_err().contains("--iq-format"));
+        // An empty command is rejected.
+        assert!(parse_args(args(&["--iq-cmd", "   ", "--iq-format", "cs8"])).is_err());
+        // Mutually exclusive with --iq and with --decode.
+        assert!(parse_args(args(&["--iq", "x.cs8", "--iq-cmd", "ssh iq", "--iq-format", "cs8"])).is_err());
+        assert!(parse_args(args(&["--iq-cmd", "ssh iq", "--iq-format", "cs8", "--decode", "y.sub"])).is_err());
+    }
+
+    #[test]
     fn parses_decode_options() {
         let decode = |paths: &[&str], freq, rate, all| {
             Ok(CliAction::Decode(headless::DecodeOptions {
                 paths: paths.iter().map(std::path::PathBuf::from).collect(),
                 freq,
                 rate,
+                iq_format: None,
                 all,
                 verbose: false,
             }))
@@ -965,6 +1049,18 @@ mod cli_tests {
         assert!(parse_args(args(&["--save"])).is_err());
         assert!(parse_args(args(&["--all"])).is_err());
         assert!(parse_args(args(&["--iq", "x.cs8", "--decode", "y.sub"])).is_err());
+        // --iq-format: parsed into the decode options, c8 is cs8, a bad format is rejected, and it
+        // only goes with --decode.
+        assert!(matches!(
+            parse_args(args(&["--decode", "-", "--iq-format", "cu8"])),
+            Ok(CliAction::Decode(o)) if o.iq_format == Some(radio::dsp::IqFormat::Cu8)
+        ));
+        assert!(matches!(
+            parse_args(args(&["--decode", "x", "--iq-format=c8"])),
+            Ok(CliAction::Decode(o)) if o.iq_format == Some(radio::dsp::IqFormat::Cs8)
+        ));
+        assert!(parse_args(args(&["--decode", "-", "--iq-format", "nope"])).is_err());
+        assert!(parse_args(args(&["--iq-format", "cu8"])).unwrap_err().contains("--decode or --iq-cmd"));
     }
 
     /// Mistakes get a message that says what to do instead.

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use crate::capture::RfModulation;
 use crate::protocols::{DecodedSignal, FlipperKey, ProtocolRegistry};
 use crate::radio::dsp::IqFormat;
-use crate::radio::iq_file::IqFileSpec;
+use crate::radio::iq_file::{IqAligner, IqFileSpec};
 use crate::radio::pipeline::RxPipeline;
 use crate::radio::preset::RfPreset;
 use crate::radio::LevelDuration;
@@ -43,6 +43,9 @@ pub struct DecodeOptions {
     pub freq: Option<u32>,
     /// Sample rate for IQ files (overrides the file name).
     pub rate: Option<u32>,
+    /// Treat each input as raw IQ of this format instead of detecting `.sub`/IQ by extension.
+    /// Needed for IQ from stdin (`-`), a pipe or a FIFO, which carry no extension (`--iq-format`).
+    pub iq_format: Option<IqFormat>,
     /// Print every decode in stream order instead of one line per distinct decode.
     pub all: bool,
     /// Also print each IQ burst (time, length, SNR, carrier offset and frequency, deviation) and its
@@ -98,7 +101,12 @@ pub fn collect_files(path: &Path) -> Vec<PathBuf> {
 /// [`collect_files`], and the folders under `path` it could not read (no permission, …): they
 /// were skipped without a word, and `--decode` exited 0 on the files it never saw.
 pub fn collect_files_checked(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    if path.is_file() {
+    // An explicitly given path that is not a directory is decoded as a single input: a regular
+    // file, but also a FIFO, a character device or /dev/stdin, so a capture can be piped in
+    // (process substitution, a named pipe). A path that does not exist is not a directory either,
+    // but exists() is false, so it falls through to the directory scan below and is reported
+    // unreadable, exactly as before.
+    if !path.is_dir() && path.exists() {
         return (vec![path.to_path_buf()], Vec::new());
     }
     let mut unreadable = Vec::new();
@@ -198,12 +206,18 @@ fn push_stream_rf(
 /// waveform when KAT can rebuild it).
 pub fn decode_sub(reg: &mut ProtocolRegistry, path: &Path) -> Result<FileResult, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let key: FlipperKey = match crate::export::flipper::parse_sub_content(&text).map_err(|e| format!("{e:#}"))? {
+    decode_sub_text(reg, &text, &path.display().to_string())
+}
+
+/// Decode the text of a Flipper `.sub` (a RAW/BinRAW capture or a Protocol/Key file). `source`
+/// names the origin in the damaged-file note on stderr: a path, or `<stdin>` for a piped capture.
+pub fn decode_sub_text(reg: &mut ProtocolRegistry, text: &str, source: &str) -> Result<FileResult, String> {
+    let key: FlipperKey = match crate::export::flipper::parse_sub_content(text).map_err(|e| format!("{e:#}"))? {
         crate::export::flipper::SubContent::Raw(sub) => {
             // A damaged file is still decoded (what the Flipper reads of it); the note goes to
             // stderr, so the decode lines keep their format.
             if let Some(damage) = &sub.damage {
-                eprintln!("kat: {}: {damage}", path.display());
+                eprintln!("kat: {source}: {damage}");
             }
             let pairs: Vec<LevelDuration> = sub.pairs.iter().map(|p| LevelDuration::new(p.level, p.duration_us)).collect();
             let mut decodes = Vec::new();
@@ -232,6 +246,9 @@ fn pulses(p: &[LevelDuration]) -> String {
 }
 
 /// Decode one IQ recording: every burst's AM and FM pairs (`verbose`: dump bursts to stderr).
+/// Default centre frequency for an IQ input with no frequency given (433.92 MHz).
+const IQ_DEFAULT_FREQ: u32 = 433_920_000;
+
 pub fn decode_iq(
     reg: &mut ProtocolRegistry,
     path: &Path,
@@ -239,11 +256,37 @@ pub fn decode_iq(
     rate: Option<u32>,
     verbose: bool,
 ) -> Result<FileResult, String> {
-    let spec = IqFileSpec::resolve(path.to_path_buf(), freq, rate, 433_920_000)?;
+    let spec = IqFileSpec::resolve(path.to_path_buf(), freq, rate, IQ_DEFAULT_FREQ)?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    decode_iq_stream(reg, file, &spec, verbose)
+}
+
+/// Decode an IQ input whose format is given explicitly (stdin, a pipe, a FIFO or an
+/// extensionless file): see [`IqFileSpec::for_stream`]. `reader` is read to end and streamed.
+pub fn decode_iq_reader(
+    reg: &mut ProtocolRegistry,
+    reader: impl Read,
+    format: IqFormat,
+    freq: Option<u32>,
+    rate: Option<u32>,
+    verbose: bool,
+) -> Result<FileResult, String> {
+    let spec = IqFileSpec::for_stream(format, freq, rate, IQ_DEFAULT_FREQ)?;
+    decode_iq_stream(reg, reader, &spec, verbose)
+}
+
+/// Stream an IQ byte source through the RX pipeline, decoding every burst. Shared by the file and
+/// the stdin/pipe paths; [`IqAligner`] keeps samples aligned across chunk boundaries.
+fn decode_iq_stream(
+    reg: &mut ProtocolRegistry,
+    mut reader: impl Read,
+    spec: &IqFileSpec,
+    verbose: bool,
+) -> Result<FileResult, String> {
     let offset = spec.target_hz as f64 - spec.centre_hz as f64;
     let mut pipeline = RxPipeline::new(spec.sample_rate, offset, spec.target_hz);
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 1 << 20];
+    let mut aligner = IqAligner::new(spec.format.bytes_per_sample());
     let mut decodes = Vec::new();
     let fs = spec.sample_rate as f64;
     let handle = |reg: &mut ProtocolRegistry, bursts: Vec<crate::radio::pipeline::Burst>, decodes: &mut Vec<DecodeLine>| {
@@ -275,12 +318,14 @@ pub fn decode_iq(
         }
     };
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
-        let bursts = pipeline.process(&buf[..n], spec.format);
-        handle(reg, bursts, &mut decodes);
+        aligner.feed(&buf[..n], |samples| {
+            let bursts = pipeline.process(samples, spec.format);
+            handle(reg, bursts, &mut decodes);
+        });
     }
     let bursts = pipeline.flush();
     handle(reg, bursts, &mut decodes);
@@ -363,10 +408,40 @@ fn decode_paths(reg: &mut ProtocolRegistry, opts: &DecodeOptions) -> i32 {
     // other paths are still decoded.
     let mut missing = false;
     for root in &opts.paths {
+        // "-" is stdin: raw IQ when --iq-format is given (pipe a live/raw IQ stream in), otherwise
+        // a Flipper .sub capture. A FIFO or /dev/stdin given as a path is handled further down.
+        if root.as_os_str() == "-" {
+            let r = match opts.iq_format {
+                Some(fmt) => decode_iq_reader(reg, std::io::stdin().lock(), fmt, opts.freq, opts.rate, opts.verbose),
+                None => {
+                    let mut text = String::new();
+                    std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string()).and_then(|_| decode_sub_text(reg, &text, "<stdin>"))
+                }
+            };
+            failed |= r.is_err();
+            for out in format_result(&r, Path::new("<stdin>"), opts.all) {
+                println!("{out}");
+            }
+            continue;
+        }
         if !root.exists() {
             println!("{} | error: no such file or directory", root.display());
             missing = true;
             continue;
+        }
+        // --iq-format forces a single, non-directory input to be read as raw IQ of that format: a
+        // FIFO, /dev/stdin, or a file whose extension does not name the format.
+        if let Some(fmt) = opts.iq_format {
+            if !root.is_dir() {
+                let r = std::fs::File::open(root)
+                    .map_err(|e| e.to_string())
+                    .and_then(|f| decode_iq_reader(reg, f, fmt, opts.freq, opts.rate, opts.verbose));
+                failed |= r.is_err();
+                for out in format_result(&r, root, opts.all) {
+                    println!("{out}");
+                }
+                continue;
+            }
         }
         let (files, unreadable) = collect_files_checked(root);
         for dir in &unreadable {
@@ -1208,6 +1283,23 @@ mod tests {
         assert!(r.decodes.iter().any(|d| d.protocol.starts_with("Kia")), "{:?}", r.decodes);
         let lines = format_result(&Ok(r), path, false);
         assert!(lines[0].contains(" | raw | Kia"), "{lines:?}");
+    }
+
+    /// Decoding a `.sub` from stdin (the `kat --decode -` path) goes through `decode_sub_text`: a
+    /// Protocol/Key capture piped in decodes exactly like the same bytes on disk.
+    #[test]
+    fn decode_sub_text_decodes_a_piped_key_file() {
+        let key = "Filetype: Flipper SubGhz Key File\nVersion: 1\nFrequency: 433920000\n\
+                   Preset: FuriHalSubGhzPreset2FSKDev476Async\nProtocol: KIA/HYU V0\nBit: 61\n\
+                   Key: 0F 73 91 67 BD 75 B2 BD\n";
+        let mut reg = ProtocolRegistry::new();
+        let r = decode_sub_text(&mut reg, key, "<stdin>");
+        let lines = format_result(&r, Path::new("<stdin>"), false);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with("| 433920000 | key | Kia V0 | x1 | data=F739167BD75B2BD/61 sn=67BD75B btn=2 cnt=7391 crc=1 tx=1"),
+            "{lines:?}"
+        );
     }
 
     /// A key file decodes through its protocol's `from_flipper_key` (source `key`); a key file of a

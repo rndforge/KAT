@@ -69,6 +69,12 @@ pollster = { version = "0.3", optional = true }
 bytemuck = { version = "1", optional = true, features = ["derive"] }
 
 
+# Non-blocking open of a named FIFO (O_NONBLOCK) for `kat --iq <fifo>`, so the reader keeps the
+# descriptor open and picks up a writer that reconnects instead of ending at the first disconnect.
+# Unix only (FIFOs are a POSIX feature); libc is already in the dependency tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 # On by default: KAT ships with GPU recovery, and CI then builds and checks it on every platform.
 # The CPU search is always the fallback. Build with --no-default-features for a lean, wgpu-free KAT

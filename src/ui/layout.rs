@@ -12,6 +12,7 @@ use crate::app::{App, InputMode, Radio, RadioState, LICENSE_TEXT};
 use crate::capture::Capture;
 use crate::radio::devices::RadioKind;
 use crate::radio::hopper::format_mhz;
+use crate::radio::iq_file::IqStreamInfo;
 
 use super::captures_list::{render_captures_list, DETAIL_FLOOR};
 use super::command::render_command_line;
@@ -344,6 +345,30 @@ fn state_style(state: RadioState) -> (&'static str, Style) {
     }
 }
 
+/// The header's status symbol, colour and label. An IQ file or `--iq-cmd` stream is a live source
+/// even with no radio attached, so it reads as a green "IQ" instead of DISCONNECTED (the state
+/// when no radio is present); a real radio's state is shown unchanged.
+fn header_status(radio_state: RadioState, iq_active: bool) -> (&'static str, Style, String) {
+    if iq_active && radio_state == RadioState::Disconnected {
+        ("●", Style::default().fg(Color::Green), "IQ".to_string())
+    } else {
+        let (symbol, style) = state_style(radio_state);
+        (symbol, style, radio_state.to_string())
+    }
+}
+
+/// The header's (device, frequency, settings) columns for a live IQ stream with no radio attached:
+/// the stream's own format, channel and sample rate. A radio would supply these; without one they
+/// would otherwise fall back to the offline HackRF defaults, whose gains do not apply to recorded
+/// samples and whose frequency ignores the stream.
+fn iq_header_columns(info: IqStreamInfo) -> (String, String, String) {
+    (
+        format!("IQ {}", info.format.extension()),
+        format!("{} MHz", format_mhz(info.target_hz)),
+        format!("{:.3} MS/s", info.sample_rate as f64 / 1e6),
+    )
+}
+
 /// " ● REC 1.2 MB" while `radio` records (with dropped buffers, if any).
 fn rec_text(radio: Option<&Radio>) -> String {
     radio
@@ -372,21 +397,30 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         render_radios_header(frame, area, app);
         return;
     }
-    let radio_state = app.radio_state();
-    let (status_symbol, status_style) = state_style(radio_state);
+    let (status_symbol, status_style, state_label) =
+        header_status(app.radio_state(), app.iq_stream_active());
     let selected = app.selected_radio();
     let radio = selected.map(|i| &app.radios()[i]);
-    let state = format!("{} {}", status_symbol, radio_state);
+    let state = format!("{} {}", status_symbol, state_label);
     // Recording indicator (raw IQ being written to disk), right after the state
     let rec = rec_text(radio);
-    let device = app.radio_device_name().unwrap_or("No device");
-    let freq = freq_text(radio, app.frequency());
-    let gains = match selected {
-        Some(i) => app.radio_settings_label(i),
-        None => {
-            let t = app.tuning();
-            format!("LNA:{} VGA:{} AMP:{}", t.lna_gain, t.vga_gain, if t.amp { "ON" } else { "OFF" })
-        }
+    // Without a radio, a live IQ stream describes itself: its own frequency, sample rate and
+    // format. The offline HackRF gains (LNA/VGA/AMP) and device name do not apply to recorded
+    // samples, so showing them for an IQ stream would be misleading.
+    let iq = selected.is_none().then(|| app.iq_stream_info()).flatten();
+    let (device, freq, gains) = match iq {
+        Some(info) => iq_header_columns(info),
+        None => (
+            app.radio_device_name().unwrap_or("No device").to_string(),
+            freq_text(radio, app.frequency()),
+            match selected {
+                Some(i) => app.radio_settings_label(i),
+                None => {
+                    let t = app.tuning();
+                    format!("LNA:{} VGA:{} AMP:{}", t.lna_gain, t.vga_gain, if t.amp { "ON" } else { "OFF" })
+                }
+            },
+        ),
     };
 
     let full_title = format!("Keyfob Analysis Toolkit v{}", VERSION);
@@ -402,7 +436,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let info = |device_shown: bool, gains_shown: bool| {
         let mut parts = Vec::new();
         if device_shown {
-            parts.push(device);
+            parts.push(device.as_str());
         }
         parts.push(&freq);
         if gains_shown {
@@ -1181,6 +1215,30 @@ mod tests {
         assert!(narrow.iter().all(|l| text::width(l) <= 40 && l.contains("MHz") && !l.contains("LNA")), "{narrow:#?}");
         let compact = strings(&radios_compact_line(&cols, 60));
         assert!(compact.contains("1 ● 433.92") && compact.contains("▸2 ○ 315.00") && compact.contains("3 ○ 868.35"), "{compact}");
+    }
+
+    /// The header reads a live green "IQ" while a file / `--iq-cmd` stream decodes with no radio,
+    /// not DISCONNECTED; an attached radio's state is never overridden.
+    #[test]
+    fn iq_stream_shows_as_connected_in_the_header() {
+        let (symbol, _, label) = header_status(RadioState::Disconnected, true);
+        assert_eq!((symbol, label.as_str()), ("●", "IQ"));
+        // No stream: the plain radio state.
+        assert_eq!(header_status(RadioState::Disconnected, false).2, "DISCONNECTED");
+        // A real radio is shown as itself even if an IQ job also runs.
+        assert_eq!(header_status(RadioState::Receiving, true).2, "RX");
+        assert_eq!(header_status(RadioState::Idle, false).2, "IDLE");
+    }
+
+    /// An IQ stream's header columns show its own format, channel and rate, never LNA/VGA/AMP
+    /// (which do not exist for recorded samples) nor the offline default frequency.
+    #[test]
+    fn iq_stream_header_shows_the_stream_not_hackrf_gains() {
+        use crate::radio::dsp::IqFormat;
+        let info = IqStreamInfo { target_hz: 433_920_000, sample_rate: 2_048_000, format: IqFormat::Cs8 };
+        let (device, freq, settings) = iq_header_columns(info);
+        assert_eq!((device.as_str(), freq.as_str(), settings.as_str()), ("IQ cs8", "433.92 MHz", "2.048 MS/s"));
+        assert!(!settings.contains("LNA") && !settings.contains("VGA") && !settings.contains("AMP"));
     }
 
     /// Each radio's meter column fits inside the bar's borders.
