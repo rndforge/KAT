@@ -60,6 +60,11 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
+# The saved session with `session_db = true` (src/session/db.rs): one SQLite row per capture in
+# session.db, so an autosave writes only what changed instead of the whole capture list. `bundled`
+# compiles SQLite into KAT (no system library needed, the same SQLite on every platform).
+rusqlite = { version = "0.44", features = ["bundled"] }
+
 # GPU key recovery (optional, cargo feature `gpu`): a compute backend over wgpu (Vulkan on
 # Linux/Windows, Metal on macOS, DX12 on Windows), shaders compiled in-process by naga — no
 # external toolchain or runtime is shipped. The CPU search is always built and is the correctness

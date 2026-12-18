@@ -58,7 +58,7 @@ fn restore_terminal() {
 }
 
 /// Graceful termination flag for Unix `SIGTERM` / `SIGHUP`, so exiting from an external signal
-/// runs [`TerminalGuard`] and [`App`]'s `Drop` (stopping radios and flushing `session.json`).
+/// runs [`TerminalGuard`] and [`App`]'s `Drop` (stopping radios and flushing the saved session).
 #[cfg(unix)]
 mod term_signal {
     use std::ffi::c_int;
