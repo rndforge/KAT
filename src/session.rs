@@ -384,8 +384,9 @@ pub fn load_session(path: &Path) -> SessionLoad {
 }
 
 /// Add a loaded session's captures (its newest `max_captures`; 0 = all) to `captures`, renumbering
-/// any id that is already taken, and move `next_capture_id` past every id. Returns how many captures
-/// were added.
+/// any id that is already taken (and the restored captures' references to it: rtl_433's
+/// [crate::classify::rules::Verdict::CopyOf]), and move `next_capture_id` past every id. Returns how
+/// many captures were added.
 pub fn restore_into(
     captures: &mut Vec<Capture>,
     next_capture_id: &mut u32,
@@ -403,14 +404,24 @@ pub fn restore_into(
         .max(captures.iter().chain(&session.captures).map(|c| c.id).max().unwrap_or(0).saturating_add(1))
         .max(1);
     let mut added = 0;
+    let mut renumbered = std::collections::HashMap::new();
     for mut c in session.captures.into_iter().skip(skip) {
         if !taken.insert(c.id) {
+            renumbered.insert(c.id, next);
             c.id = next;
             taken.insert(next);
             next = next.saturating_add(1);
         }
         captures.push(c);
         added += 1;
+    }
+    let first = captures.len() - added;
+    for outcome in captures[first..].iter_mut().filter_map(|c| c.rtl433.as_mut()) {
+        if let Some(crate::classify::rules::Verdict::CopyOf(id)) = &mut outcome.hidden {
+            if let Some(&new) = renumbered.get(id) {
+                *id = new;
+            }
+        }
     }
     *next_capture_id = next;
     added
@@ -435,6 +446,8 @@ pub fn fingerprint(captures: &[Capture], next_capture_id: u32) -> u64 {
         (c.status as u8, c.received_rf.map(|r| r as u8)).hash(&mut h);
         (&c.year, &c.make, &c.model, &c.region, &c.command, &c.source_file).hash(&mut h);
         c.key_recovery.hash(&mut h);
+        // rtl_433's outcome comes after the capture, from the classifier job.
+        c.rtl433.as_ref().map(|o| (o.messages.len(), o.hidden)).hash(&mut h);
     }
     h.finish()
 }
@@ -613,6 +626,18 @@ mod tests {
         c
     }
 
+    /// What rtl_433 makes of a Nexus-TH sensor's capture that holds its message twice.
+    fn sensor_outcome() -> crate::capture::Rtl433Outcome {
+        let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}) else {
+            unreachable!("a JSON object")
+        };
+        let message = crate::classify::rtl433::Message { protocol: 19, model: "Nexus-TH".to_string(), fields };
+        crate::capture::Rtl433Outcome {
+            messages: vec![message.clone(), message],
+            hidden: Some(crate::classify::rules::Verdict::Repeated(0)),
+        }
+    }
+
     fn as_json(c: &Capture) -> serde_json::Value {
         serde_json::to_value(c).unwrap()
     }
@@ -623,6 +648,7 @@ mod tests {
         let paths = SessionPaths::in_dir(&dir);
         let mut unknown = Capture::from_pairs(9, 315_000_000, vec![StoredLevelDuration { level: true, duration_us: 1 }]);
         unknown.received_rf = Some(RfModulation::Both);
+        unknown.rtl433 = Some(sensor_outcome());
         let mut decoded = full_capture(4);
         decoded.status = CaptureStatus::Decoded;
         decoded.received_rf = Some(RfModulation::AM);
@@ -656,6 +682,9 @@ mod tests {
         assert!(c.measured.is_some_and(|m| m.deviation_hz == Some(47_600.0) && m.both_paths));
         // A capture without a measurement (a file, a Flipper) does not grow the key.
         assert!(as_json(&captures[2]).get("measured").is_none());
+        // rtl_433's outcome is kept, and a capture it never ran on has no key for it.
+        assert_eq!(loaded.captures[2].rtl433, Some(sensor_outcome()));
+        assert!(as_json(&captures[0]).get("rtl433").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -854,6 +883,23 @@ mod tests {
     }
 
     #[test]
+    fn a_renumbered_capture_is_still_the_one_its_copy_names() {
+        use crate::classify::rules::Verdict;
+        let original = full_capture(2);
+        let mut copy = full_capture(1);
+        copy.rtl433 = Some(crate::capture::Rtl433Outcome { messages: Vec::new(), hidden: Some(Verdict::CopyOf(2)) });
+        let loaded = parse_session(&serde_json::to_string(&SessionSnapshot::new(&[copy, original], 3, 0)).unwrap()).unwrap();
+        let mut list = vec![full_capture(2)];
+        let mut next = 3;
+
+        restore_into(&mut list, &mut next, loaded, 0);
+
+        // The restored #2 became #3; the copy names it, not the #2 that was in the list.
+        assert_eq!(list.iter().map(|c| c.id).collect::<Vec<_>>(), vec![2, 1, 3]);
+        assert_eq!(list[1].rtl433.as_ref().and_then(|o| o.hidden), Some(Verdict::CopyOf(3)));
+    }
+
+    #[test]
     fn fingerprint_tracks_user_visible_changes() {
         let mut captures = vec![full_capture(1), full_capture(2)];
         let fp = fingerprint(&captures, 3);
@@ -868,7 +914,11 @@ mod tests {
         assert_ne!(fingerprint(&captures[..1], 3), fingerprint(&captures, 3));
         // A key search that found nothing changes no other field, and must be saved too.
         captures[0].key_recovery = Some(crate::capture::KeyRecovery::NotFound("PSA BF1/BF2".to_string()));
-        assert_ne!(fp3, fingerprint(&captures, 3));
+        let fp4 = fingerprint(&captures, 3);
+        assert_ne!(fp3, fp4);
+        // rtl_433's outcome arrives after the capture, and must be saved too.
+        captures[1].rtl433 = Some(sensor_outcome());
+        assert_ne!(fp4, fingerprint(&captures, 3));
     }
 
     #[test]

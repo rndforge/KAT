@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for an rtl_433 that ends successfully without reading its input, in KAT's tests.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+exit 0

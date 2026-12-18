@@ -199,6 +199,9 @@ pub struct ListView {
     /// The filter as typed; empty: every capture is shown.
     pub filter: String,
     pub sort: Sort,
+    /// The captures rtl_433 shows to be sensors are not shown ([Capture::hidden_by_rtl433]; on with
+    /// config `[rtl433] enabled`, switched by `:rtl433 show|hide`).
+    pub hide_sensors: bool,
     /// While the filter is typed (`/`): the filter and the selected capture's ID from before,
     /// which Esc goes back to.
     before_edit: Option<(String, Option<u32>)>,
@@ -264,12 +267,14 @@ fn term_fits(term: &Term, c: &Capture) -> bool {
     found != term.exclude
 }
 
-/// The captures the list shows under `filter` and `sort`: indexes into `captures`, in the order
-/// of the list's rows.
-pub(super) fn visible(captures: &[Capture], filter: &str, sort: Sort) -> Vec<usize> {
+/// The captures the list shows under `filter` and `sort`, without the sensors with `hide_sensors`:
+/// indexes into `captures`, in the order of the list's rows.
+pub(super) fn visible(captures: &[Capture], filter: &str, sort: Sort, hide_sensors: bool) -> Vec<usize> {
     let terms = terms(filter);
-    let mut rows: Vec<usize> =
-        (0..captures.len()).filter(|&i| terms.iter().all(|term| term_fits(term, &captures[i]))).collect();
+    let shown = |c: &Capture| !(hide_sensors && c.hidden_by_rtl433().is_some());
+    let mut rows: Vec<usize> = (0..captures.len())
+        .filter(|&i| shown(&captures[i]) && terms.iter().all(|term| term_fits(term, &captures[i])))
+        .collect();
     if sort.column == Column::Id {
         // The list's own order: IDs only grow along it.
         if sort.descending {
@@ -380,25 +385,35 @@ pub(super) fn parse_sort(args: &[&str]) -> Result<Sort, String> {
 impl App {
     /// The captures the list shows: indexes into `captures`, in the order of its rows.
     pub fn visible_captures(&self) -> Vec<usize> {
-        visible(&self.captures, &self.list_view.filter, self.list_view.sort)
+        visible(&self.captures, &self.list_view.filter, self.list_view.sort, self.list_view.hide_sensors)
+    }
+
+    /// How many captures the filter keeps that the list leaves out as sensors (`hide_sensors`).
+    pub fn sensors_left_out(&self) -> usize {
+        if !self.list_view.hide_sensors {
+            return 0;
+        }
+        let terms = terms(&self.list_view.filter);
+        let fits = |c: &Capture| terms.iter().all(|term| term_fits(term, c));
+        self.captures.iter().filter(|c| c.hidden_by_rtl433().is_some() && fits(c)).count()
     }
 
     /// The selection is a capture the list shows: after the filter changed, and once per pass of
     /// the main loop (a capture can stop fitting the filter: a key search names its protocol, `i`
     /// sets its make), it moves from a hidden capture to the nearest shown one.
     pub fn keep_selection_shown(&mut self) {
-        // Without a filter every capture is shown.
-        if self.list_view.filter.is_empty() {
+        // Without a filter or hidden sensors every capture is shown.
+        if self.list_view.filter.is_empty() && !self.list_view.hide_sensors {
             return;
         }
         let view = self.visible_captures();
         self.selected_capture = self.selected_capture.and_then(|at| nearest(&view, at));
     }
 
-    /// Select the capture at `at` when the list shows it; under a filter that hides it the
-    /// selection stays where it is.
+    /// Select the capture at `at` when the list shows it; when the filter or the hidden sensors
+    /// leave it out, the selection stays where it is.
     pub(super) fn select_if_shown(&mut self, at: usize) {
-        if self.list_view.filter.is_empty() || self.visible_captures().contains(&at) {
+        if self.visible_captures().contains(&at) {
             self.selected_capture = Some(at);
         }
     }
@@ -406,7 +421,8 @@ impl App {
     /// Select a capture the user just added (a loaded file, `:new`). A filter that hides it goes:
     /// the list shows what the action gave. True when it did.
     pub(super) fn select_added(&mut self, at: usize) -> bool {
-        let hidden = !self.list_view.filter.is_empty() && !self.visible_captures().contains(&at);
+        let (filter, sort) = (&self.list_view.filter, self.list_view.sort);
+        let hidden = !filter.is_empty() && !visible(&self.captures, filter, sort, false).contains(&at);
         if hidden {
             self.list_view.filter.clear();
         }
@@ -590,7 +606,7 @@ mod tests {
     }
 
     fn ids(captures: &[Capture], filter: &str, sort: Sort) -> Vec<u32> {
-        visible(captures, filter, sort).into_iter().map(|i| captures[i].id).collect()
+        visible(captures, filter, sort, false).into_iter().map(|i| captures[i].id).collect()
     }
 
     fn by(column: Column, descending: bool) -> Sort {
@@ -600,9 +616,41 @@ mod tests {
     #[test]
     fn no_filter_and_no_sort_is_the_list() {
         let list = list();
-        assert_eq!(visible(&list, "", Sort::default()), vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(visible(&list, "   ", Sort::default()), vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(visible(&[], "acme", Sort::default()), Vec::<usize>::new());
+        assert_eq!(visible(&list, "", Sort::default(), false), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&list, "   ", Sort::default(), false), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&[], "acme", Sort::default(), false), Vec::<usize>::new());
+    }
+
+    /// rtl_433's outcome for a capture: nothing decoded, hidden or not.
+    fn outcome(hidden: Option<crate::classify::rules::Verdict>) -> Option<crate::capture::Rtl433Outcome> {
+        Some(crate::capture::Rtl433Outcome { messages: Vec::new(), hidden })
+    }
+
+    #[test]
+    fn sensors_are_left_out_while_they_are_hidden() {
+        let mut list = list();
+        list[3].rtl433 = outcome(Some(crate::classify::rules::Verdict::CopyOf(9)));
+        assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 4, 5]);
+        assert_eq!(visible(&list, "", Sort::default(), false), vec![0, 1, 2, 3, 4, 5]);
+        // Listed, a sensor is marked: the filter finds it by its status.
+        assert_eq!(visible(&list, "status:sensor", Sort::default(), false), vec![3]);
+        // An outcome that hides nothing, and a decoded capture, stay in the list.
+        list[3].rtl433 = outcome(None);
+        list[0].rtl433 = outcome(Some(crate::classify::rules::Verdict::CopyOf(9)));
+        assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A sensor no rule confirmed stays in the list while the sensors are hidden. Its status,
+    /// "Sensor?", lets the filter find it, and leave it out with the others (`!sensor`).
+    #[test]
+    fn a_sensor_no_rule_confirmed_stays_in_the_list() {
+        let mut list = list();
+        let serde_json::Value::Object(fields) = serde_json::json!({"id": 185, "channel": 1}) else { unreachable!("a JSON object") };
+        let nexus = crate::classify::rtl433::Message { protocol: 1, model: "Nexus-TH".to_string(), fields };
+        list[3].rtl433 = Some(crate::capture::Rtl433Outcome { messages: vec![nexus], hidden: None });
+        assert_eq!(visible(&list, "", Sort::default(), true), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&list, "status:sensor?", Sort::default(), true), vec![3]);
+        assert_eq!(visible(&list, "!sensor", Sort::default(), true), vec![0, 1, 2, 4, 5]);
     }
 
     #[test]

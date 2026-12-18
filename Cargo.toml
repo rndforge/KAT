@@ -71,7 +71,9 @@ bytemuck = { version = "1", optional = true, features = ["derive"] }
 
 # Non-blocking open of a named FIFO (O_NONBLOCK) for `kat --iq <fifo>`, so the reader keeps the
 # descriptor open and picks up a writer that reconnects instead of ending at the first disconnect.
-# Unix only (FIFOs are a POSIX feature); libc is already in the dependency tree.
+# Stop a timed-out or failed rtl_433 run with its whole process group (src/classify/rtl433.rs), so
+# what a wrapper script started without `exec` does not keep the pipes open. Unix only (FIFOs and
+# process groups are POSIX features); libc is already in the dependency tree.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

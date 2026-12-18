@@ -22,6 +22,19 @@ All notable changes to KAT are documented here.
   KAT exits.
 - **`kat --iq` accepts a named FIFO**, not only a regular file, so a live stream can be fed to the
   TUI through a FIFO (`mkfifo /tmp/iq.cs8; ssh … >/tmp/iq.cs8 & kat --iq /tmp/iq.cs8`).
+- **rtl_433 hides the sensors among the unknown signals** (optional, `[rtl433] enabled = true`).
+  With rtl_433 25.12 or newer installed, every unknown capture is run through it in the
+  background, and the weather sensors, tyre pressure sensors and meters it finds are hidden from
+  the list, so the unknown signals left are the ones worth a look. A capture counts as a sensor
+  only when rtl_433 decodes the same message from it twice, or a device it decoded from two
+  earlier captures in the last 10 minutes; the AM/FM copy of such a burst is hidden with it.
+  What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT does not
+  know, is never hidden. A capture rtl_433 decodes only sensors from that no rule confirms yet
+  (a sensor's first sightings, or a keyfob a decoder takes for a sensor) stays in the list,
+  dimmed and marked `Sensor?`.
+  `:rtl433` tells how many were found, `:rtl433 show` lists them (dimmed, marked `Sensor`) and
+  `:rtl433 hide` hides them again; the detail panel says what rtl_433 decoded and why the
+  capture is or is not a sensor. Nothing is deleted, and the result is kept in the session.
 
 ### Changed
 

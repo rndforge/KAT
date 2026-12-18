@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for rtl_433 25.12 in KAT's tests (src/classify/job.rs): like fake-rtl_433-ok, but a
+# decode whose input has a line "FAIL" fails (exit 3), as a real run can (a timeout, a crash).
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+if grep -q '^FAIL$'; then
+    echo "fake decode failure" >&2
+    exit 3
+fi
+cat "$(dirname "$0")/selftest.jsonl"

@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use crate::app::{App, Column, RadioState, Sort};
-use crate::capture::{Capture, CaptureStatus, KeyRecovery, ModulationType};
+use crate::capture::{Capture, CaptureStatus, KeyRecovery, ModulationType, Rtl433Outcome};
+use crate::classify::mapping::{class_of, DeviceClass};
+use crate::classify::rtl433::Message;
+use crate::classify::rules::Verdict;
 use crate::protocols::hitag2_keys::{self, ShownKey};
 use crate::radio::hopper::format_mhz;
 use crate::saved_fobs::SavedFobMatch;
@@ -191,11 +194,14 @@ fn choose_columns(width: u16, content: &[(Col, u16)]) -> (Vec<(Col, u16)>, u16) 
 }
 
 /// One capture's table row: the text of each column (in [Col::ALL] order), whether it matches a
-/// saved .fob, and whether it has a known vulnerability.
+/// saved .fob, whether it has a known vulnerability, and whether it is a sensor's, which the list
+/// dims: listed with `:rtl433 show` ([Capture::hidden_by_rtl433]), or not confirmed
+/// ([Capture::unconfirmed_sensor]).
 struct RowText {
     cells: [String; 12],
     saved: bool,
     vuln: bool,
+    sensor: bool,
 }
 
 fn row_text(capture: &Capture, saved: bool) -> RowText {
@@ -205,13 +211,16 @@ fn row_text(capture: &Capture, saved: bool) -> RowText {
         Col::Id => format!("{:02}{}", capture.id, if saved { "★" } else { "" }),
         _ => col.column().text(capture),
     });
-    RowText { cells, saved, vuln: capture.vuln_found() }
+    let sensor = capture.hidden_by_rtl433().is_some() || capture.unconfirmed_sensor();
+    RowText { cells, saved, vuln: capture.vuln_found(), sensor }
 }
 
-/// A table cell: its text cut to the column with "…", in the column's colour.
+/// A table cell: its text cut to the column with "…", in the column's colour; a sensor's row is
+/// dimmed.
 fn table_cell(col: Col, row: &RowText, capture: &Capture, width: u16) -> Cell<'static> {
     let content = &row.cells[Col::ALL.iter().position(|&c| c == col).unwrap_or(0)];
     let style = match col {
+        _ if row.sensor => Style::default().fg(Color::DarkGray),
         Col::Mod => match capture.modulation() {
             ModulationType::Pwm => Style::default().fg(Color::Magenta),
             ModulationType::Manchester => Style::default().fg(Color::Cyan),
@@ -242,27 +251,31 @@ fn table_cell(col: Col, row: &RowText, capture: &Capture, width: u16) -> Cell<'s
     Cell::from(text::truncate_end(content, width as usize)).style(style)
 }
 
-/// The table's title: " Captures ", and under a filter or a sort what the list shows:
-/// " Captures · 3 of 15 · filter: acme · sort: Serial ▼ ". For a box `width` columns wide: a long
-/// filter is cut, and the sort (the header marks it too) goes before the count does.
-fn list_title(shown: usize, count: usize, filter: &str, sort: Sort, width: usize) -> String {
+/// The table's title: " Captures ", and under a filter, hidden sensors or a sort what the list
+/// shows: " Captures · 3 of 15 · 2 sensors hidden · filter: acme · sort: Serial ▼ ". For a box
+/// `width` columns wide: a long filter is cut, and the sort (the header marks it too) goes before
+/// the count does.
+fn list_title(shown: usize, count: usize, hidden: usize, filter: &str, sort: Sort, width: usize) -> String {
     let filter = filter.trim();
     let room = width.saturating_sub(2);
     let sorted = (!sort.is_arrival_order())
         .then(|| format!("sort: {} {}", sort.column.title(), if sort.descending { "▼" } else { "▲" }));
+    let hidden = (hidden > 0).then(|| format!("{hidden} sensor{} hidden", if hidden == 1 { "" } else { "s" }));
     let title = |filter_room: Option<usize>, sorted: Option<&String>| {
         let mut parts = vec!["Captures".to_string()];
-        if !filter.is_empty() {
+        if !filter.is_empty() || hidden.is_some() {
             parts.push(format!("{shown} of {count}"));
-            if let Some(room) = filter_room {
-                parts.push(format!("filter: {}", text::truncate_end(filter, room)));
-            }
+        }
+        parts.extend(hidden.clone());
+        if let (false, Some(room)) = (filter.is_empty(), filter_room) {
+            parts.push(format!("filter: {}", text::truncate_end(filter, room)));
         }
         parts.extend(sorted.cloned());
         format!(" {} ", parts.join(" · "))
     };
     if filter.is_empty() {
-        return title(None, sorted.as_ref());
+        let full = title(None, sorted.as_ref());
+        return if text::width(&full) <= room { full } else { title(None, None) };
     }
     // The filter's text gets what the other parts leave, a few columns at least.
     const FILTER_MIN: usize = 6;
@@ -281,7 +294,7 @@ fn render_table(frame: &mut Frame, area: Rect, app: &App) {
     let view = app.visible_captures();
     let sort = app.list_view.sort;
     let filter = app.list_view.filter.as_str();
-    let title = list_title(view.len(), app.captures.len(), filter, sort, area.width as usize);
+    let title = list_title(view.len(), app.captures.len(), app.sensors_left_out(), filter, sort, area.width as usize);
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
 
@@ -350,6 +363,9 @@ fn render_table(frame: &mut Frame, area: Rect, app: &App) {
         let hint = if app.captures.is_empty() {
             let receiving = app.radios().iter().any(|r| r.state == RadioState::Receiving);
             empty_hint(app.radio_state() != RadioState::Disconnected, receiving)
+        } else if filter.trim().is_empty() {
+            // Nothing but hidden sensors.
+            ONLY_SENSORS_HINT
         } else {
             NO_MATCH_HINT
         };
@@ -366,6 +382,9 @@ fn render_table(frame: &mut Frame, area: Rect, app: &App) {
 
 /// What the list says when its filter fits no capture.
 const NO_MATCH_HINT: &str = "No capture fits the filter — press / to change it, Esc to clear it";
+
+/// What the list says when it hides every capture as a sensor.
+const ONLY_SENSORS_HINT: &str = "Only sensors so far, hidden — :rtl433 show lists them";
 
 /// What an empty list says: the way to a first capture, by what the radios do. While one
 /// receives it is the remote's turn ("press r" would stop the radio).
@@ -498,6 +517,66 @@ fn emulation_banner(code: &str) -> &'static str {
     }
 }
 
+/// A message rtl_433 decoded, by its model and what tells its device from others of the model:
+/// "Nexus-TH id 185 ch 1".
+fn rtl433_device(message: &Message) -> String {
+    let mut text = message.model.clone();
+    for (key, short) in [("id", "id"), ("channel", "ch")] {
+        match message.fields.get(key) {
+            Some(serde_json::Value::String(v)) => text.push_str(&format!(" {short} {v}")),
+            Some(v) => text.push_str(&format!(" {short} {v}")),
+            None => {}
+        }
+    }
+    text
+}
+
+/// The "rtl_433:" and "Sensor:" fields of an unknown capture: what rtl_433 decoded from it (the
+/// message the verdict names, else the first), and whether that makes it a sensor the list may
+/// hide, and why ([crate::classify::rules]).
+fn rtl433_fields(outcome: &Rtl433Outcome) -> Vec<Field> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let named = match outcome.hidden {
+        Some(Verdict::Repeated(i) | Verdict::KnownDevice(i)) => i,
+        _ => 0,
+    };
+    let decoded = match outcome.messages.get(named) {
+        None => Span::styled("nothing decoded", dim),
+        Some(message) => {
+            let more = outcome.messages.len() - 1;
+            let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+            Span::styled(format!("{}{more}", rtl433_device(message)), theme::TEXT)
+        }
+    };
+    let not_hidden = || {
+        let classes: Vec<Option<DeviceClass>> = outcome.messages.iter().map(|m| class_of(&m.model)).collect();
+        if classes.contains(&None) {
+            Some("no: a model not in KAT's table")
+        } else if classes.contains(&Some(DeviceClass::Remote)) {
+            Some("no: a remote")
+        } else if classes.contains(&Some(DeviceClass::Security)) {
+            Some("no: an alarm system device")
+        } else if classes.contains(&Some(DeviceClass::Other)) {
+            Some("no: not a sensor")
+        } else if classes.is_empty() {
+            None
+        } else {
+            Some("not confirmed (once, not repeated)")
+        }
+    };
+    let sensor = match outcome.hidden {
+        Some(Verdict::Repeated(_)) => Some(("yes: repeated in the capture".to_string(), Color::Green)),
+        Some(Verdict::KnownDevice(_)) => Some(("yes: seen in earlier captures (2+ in 10 min)".to_string(), Color::Green)),
+        Some(Verdict::CopyOf(id)) => Some((format!("yes: other path of #{id:02}"), Color::Green)),
+        None => not_hidden().map(|why| (why.to_string(), Color::Yellow)),
+    };
+    let mut fields = vec![("rtl_433:", vec![decoded])];
+    if let Some((why, color)) = sensor {
+        fields.push(("Sensor:", vec![Span::styled(why, Style::default().fg(color))]));
+    }
+    fields
+}
+
 /// The "HiTag2:" row: the remote's HITAG2 key in the standard byte order, which qDoctor shows and
 /// doctor-firmware's key prompt takes, and for a Fiat remote also in the Fiat cipher's, which
 /// its line in `hitag2_keys.txt` has. Twelve digits each, as that file and the status line write
@@ -619,6 +698,11 @@ fn signal_detail_lines(
         ],
         max,
     ));
+
+    // What rtl_433 made of an unknown capture (config [rtl433]).
+    if let Some(outcome) = &capture.rtl433 {
+        lines.extend(detail_row(rtl433_fields(outcome), max));
+    }
 
     // The whole frame: a PSA frame's last 16 bits are in `data_extra` (issue #6: "only 8 of the
     // 10 bytes").
@@ -926,31 +1010,94 @@ mod tests {
         cols.iter().map(|&(_, w)| w).sum::<u16>() + spacing * (cols.len() as u16 - 1)
     }
 
+    /// The fields as text: "rtl_433: … | Sensor: …".
+    fn fields_text(fields: &[Field]) -> String {
+        let text = |(label, spans): &Field| format!("{label} {}", spans.iter().map(|s| s.content.as_ref()).collect::<String>());
+        fields.iter().map(text).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn the_rtl433_row_says_what_was_decoded_and_why_it_is_a_sensor_or_not() {
+        let message = |model: &str, fields: serde_json::Value| {
+            let serde_json::Value::Object(fields) = fields else { unreachable!("a JSON object") };
+            Message { protocol: 1, model: model.to_string(), fields }
+        };
+        let nexus = message("Nexus-TH", serde_json::json!({"id": 185, "channel": 1, "temperature_C": 3.5}));
+        let outcome = |messages: Vec<Message>, hidden| Rtl433Outcome { messages, hidden };
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![nexus.clone(), nexus.clone()], Some(Verdict::Repeated(0))))),
+            "rtl_433: Nexus-TH id 185 ch 1 (+1 more) | Sensor: yes: repeated in the capture"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(Vec::new(), Some(Verdict::CopyOf(7))))),
+            "rtl_433: nothing decoded | Sensor: yes: other path of #07"
+        );
+        assert_eq!(fields_text(&rtl433_fields(&outcome(Vec::new(), None))), "rtl_433: nothing decoded");
+        let remote = message("Generic-Remote", serde_json::json!({"id": "0x1234", "cmd": 8}));
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![remote], None))),
+            "rtl_433: Generic-Remote id 0x1234 | Sensor: no: a remote"
+        );
+        assert_eq!(
+            fields_text(&rtl433_fields(&outcome(vec![nexus], None))),
+            "rtl_433: Nexus-TH id 185 ch 1 | Sensor: not confirmed (once, not repeated)"
+        );
+    }
+
+    /// A sensor's row is dimmed, confirmed (listed with `:rtl433 show`) or not; the row of an
+    /// unknown signal rtl_433 decoded a remote from is not.
+    #[test]
+    fn a_sensor_row_is_dimmed() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let serde_json::Value::Object(fields) = serde_json::json!({"id": 185}) else { unreachable!("a JSON object") };
+        let message = |model: &str| Message { protocol: 1, model: model.to_string(), fields: fields.clone() };
+        // The colour the Time column's text is drawn in.
+        let colour = |capture: &Capture| {
+            let cell = table_cell(Col::Time, &row_text(capture, false), capture, 12);
+            let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
+            let table = Table::new([Row::new([cell])], [Constraint::Length(12)]);
+            terminal.draw(|frame| frame.render_widget(table, frame.area())).unwrap();
+            terminal.backend().buffer()[(0, 0)].fg
+        };
+        let mut c = Capture::from_pairs(0, 433_920_000, Vec::new());
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Generic-Remote")], hidden: None });
+        assert_eq!(colour(&c), Color::Reset, "a remote");
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Nexus-TH")], hidden: None });
+        assert_eq!(colour(&c), Color::DarkGray, "not confirmed");
+        c.rtl433 = Some(Rtl433Outcome { messages: vec![message("Nexus-TH")], hidden: Some(Verdict::KnownDevice(0)) });
+        assert_eq!(colour(&c), Color::DarkGray, "confirmed");
+    }
+
     #[test]
     fn the_title_says_what_the_list_shows() {
         let arrival = Sort::default();
         let by_serial = Sort { column: Column::Serial, descending: true };
-        assert_eq!(list_title(15, 15, "", arrival, 80), " Captures ");
-        assert_eq!(list_title(3, 15, "acme", arrival, 80), " Captures · 3 of 15 · filter: acme ");
-        assert_eq!(list_title(15, 15, "  ", by_serial, 80), " Captures · sort: Serial ▼ ");
+        assert_eq!(list_title(15, 15, 0, "", arrival, 80), " Captures ");
+        assert_eq!(list_title(3, 15, 0, "acme", arrival, 80), " Captures · 3 of 15 · filter: acme ");
+        assert_eq!(list_title(15, 15, 0, "  ", by_serial, 80), " Captures · sort: Serial ▼ ");
         assert_eq!(
-            list_title(3, 15, " acme ", Sort { descending: false, ..by_serial }, 80),
+            list_title(3, 15, 0, " acme ", Sort { descending: false, ..by_serial }, 80),
             " Captures · 3 of 15 · filter: acme · sort: Serial ▲ "
         );
-        assert_eq!(list_title(15, 15, "", Sort { column: Column::Id, descending: true }, 80), " Captures · sort: ID ▼ ");
+        assert_eq!(list_title(15, 15, 0, "", Sort { column: Column::Id, descending: true }, 80), " Captures · sort: ID ▼ ");
         // A long filter is cut to the box, between its corners.
         let long = "protocol:acme serial:0a1b2c3 !status:unknown btn:unlock";
-        let cut = list_title(1, 15, long, by_serial, 70);
+        let cut = list_title(1, 15, 0, long, by_serial, 70);
         assert_eq!(text::width(&cut), 68, "{cut}");
         assert!(cut.starts_with(" Captures · 1 of 15 · filter: protocol:acme") && cut.ends_with("… · sort: Serial ▼ "), "{cut}");
         // With no room for a few columns of it beside the sort, the sort goes (the header marks
         // it), then the filter's text.
-        let narrow = list_title(1, 15, long, by_serial, 50);
+        let narrow = list_title(1, 15, 0, long, by_serial, 50);
         assert_eq!(text::width(&narrow), 48, "{narrow}");
         assert!(narrow.ends_with("… ") && !narrow.contains("sort"), "{narrow}");
-        assert_eq!(list_title(1, 15, long, by_serial, 30), " Captures · 1 of 15 ");
-        assert_eq!(list_title(1, 15, "ab", by_serial, 35), " Captures · 1 of 15 · filter: ab ");
-        assert_eq!(list_title(1, 15, "ab", by_serial, 34), " Captures · 1 of 15 ");
+        assert_eq!(list_title(1, 15, 0, long, by_serial, 30), " Captures · 1 of 15 ");
+        assert_eq!(list_title(1, 15, 0, "ab", by_serial, 35), " Captures · 1 of 15 · filter: ab ");
+        assert_eq!(list_title(1, 15, 0, "ab", by_serial, 34), " Captures · 1 of 15 ");
+        // Hidden sensors: the count, without a filter too.
+        assert_eq!(list_title(13, 15, 2, "", arrival, 80), " Captures · 13 of 15 · 2 sensors hidden ");
+        assert_eq!(list_title(1, 15, 1, "acme", arrival, 80), " Captures · 1 of 15 · 1 sensor hidden · filter: acme ");
+        // Without a filter the sort goes first in a narrow box too.
+        assert_eq!(list_title(13, 15, 2, "", by_serial, 50), " Captures · 13 of 15 · 2 sensors hidden ");
     }
 
     #[test]

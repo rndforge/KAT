@@ -1,0 +1,16 @@
+//! Classifying Unknown captures with rtl_433, to tell the ISM traffic that is no keyfob (weather
+//! sensors and other OOK devices rtl_433 knows) from the captures worth a closer look. Captures
+//! reach rtl_433 as pulse data, so only its OOK decoders run: FSK devices (most TPMS among them)
+//! stay unclassified. rtl_433 runs as a separate program; nothing of it is linked in.
+//!
+//! - [ook]: a capture's level/duration pairs as rtl_433 pulse data (`.ook` text).
+//! - [rtl433]: runs rtl_433 on pulse data and reads the messages it decodes.
+//! - [mapping]: rtl_433's device models sorted into classes, and which classes may be hidden.
+//! - [rules]: when rtl_433's messages for a capture count, so that the capture may be hidden.
+//! - [job]: the background thread that runs rtl_433 on captures and judges its messages.
+
+pub mod job;
+pub mod mapping;
+pub mod ook;
+pub mod rtl433;
+pub mod rules;

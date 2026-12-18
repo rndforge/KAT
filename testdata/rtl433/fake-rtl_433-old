@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for an rtl_433 older than KAT accepts (a Git build of 21.12), in KAT's tests.
+echo "rtl_433 version 21.12-13-gabcdef0 branch master at 202112311250 inputs file rtl_tcp RTL-SDR" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+cat > /dev/null
+cat "$(dirname "$0")/selftest.jsonl"

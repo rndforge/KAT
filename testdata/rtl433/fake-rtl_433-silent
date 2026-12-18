@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for an rtl_433 that cannot read its input, in KAT's tests: like the real one given a
+# wrong input format, it prints no message and exits with status 0. It does read all of stdin,
+# so the test does not depend on whether the caller finished writing before it exited.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+cat > /dev/null

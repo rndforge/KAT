@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for rtl_433 25.12 in KAT's tests, printing more than a pipe buffer holds (the
+# self-test output 1000 times, about 160 KB) before it reads its input: a caller that writes
+# all input before reading the output, or the other way round, blocks.
+echo "rtl_433 version 25.12 (2025-12-12) inputs file rtl_tcp" >&2
+case " $* " in *" -V "*) exit 0 ;; esac
+messages="$(cat "$(dirname "$0")/selftest.jsonl")"
+i=0
+while [ "$i" -lt 1000 ]; do
+	printf '%s\n' "$messages"
+	i=$((i + 1))
+done
+cat > /dev/null

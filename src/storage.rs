@@ -94,6 +94,14 @@ pub struct Config {
     // [session]
     /// Autosave all captures to `session.json` and offer to restore them at the next start.
     pub session_autosave: bool,
+
+    // [rtl433]
+    /// Run rtl_433 on every unknown capture in the background, to hide the sensors among them
+    /// (`enabled`; off by default: rtl_433 is a separate program). `:rtl433 show` and
+    /// `:rtl433 hide` switch the hiding while KAT runs.
+    pub rtl433_enabled: bool,
+    /// The rtl_433 program (`program`): a name looked up in PATH, or a path.
+    pub rtl433_program: PathBuf,
 }
 
 impl Config {
@@ -126,6 +134,8 @@ impl Config {
             default_export_format: "fob".to_string(),
             include_raw_pairs: true,
             session_autosave: true,
+            rtl433_enabled: false,
+            rtl433_program: PathBuf::from("rtl_433"),
         }
     }
 
@@ -212,6 +222,9 @@ impl Config {
             r.bool("general", "session_autosave", defaults.session_autosave)
         };
 
+        let rtl433_enabled = r.bool("rtl433", "enabled", defaults.rtl433_enabled);
+        let rtl433_program = r.text("rtl433", "program").map(|s| expand_tilde(&s)).unwrap_or(defaults.rtl433_program);
+
         let config = Self {
             export_directory,
             import_directory,
@@ -237,6 +250,8 @@ impl Config {
             default_export_format,
             include_raw_pairs,
             session_autosave,
+            rtl433_enabled,
+            rtl433_program,
         };
         (config, r.warnings)
     }
@@ -359,6 +374,19 @@ include_raw_pairs = {raw_pairs}
 ; directory and offer to restore them at the next start. The file holds rolling codes:
 ; it is written with owner-only permissions (0600). :clear deletes it.
 session_autosave = {session_autosave}
+
+[rtl433]
+; Run rtl_433 (25.12 or newer; a separate program, https://github.com/merbanan/rtl_433) on every
+; unknown capture, in the background, to find the weather sensors, tyre pressure sensors and
+; meters among them. Such a capture is hidden from the list and marked Sensor when rtl_433 decodes
+; the same message from it twice, or a device it decoded from two earlier captures in the last
+; 10 minutes. What rtl_433 decodes as a remote, keyfob or alarm system device, or as a model KAT
+; does not know, is never hidden, and nothing is deleted: :rtl433 show lists the sensors,
+; :rtl433 hide hides them again.
+enabled = {rtl433_enabled}
+
+; The rtl_433 program: a name looked up in PATH, or its path (~ for the home directory).
+program = {rtl433_program}
 {radio_sections}"#,
             path = path.display(),
             export_dir = export_str,
@@ -400,6 +428,8 @@ session_autosave = {session_autosave}
             export_fmt = self.default_export_format,
             raw_pairs = self.include_raw_pairs,
             session_autosave = self.session_autosave,
+            rtl433_enabled = self.rtl433_enabled,
+            rtl433_program = self.rtl433_program.to_string_lossy(),
         );
 
         fs::write(path, content)
@@ -571,6 +601,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     ("export", &["default_format", "include_raw_pairs"]),
     ("session", &["session_autosave"]),
+    ("rtl433", &["enabled", "program"]),
 ];
 
 /// Receive frequencies `default_frequency` may name: the range `:freq` accepts.
@@ -990,6 +1021,34 @@ mod config_warning_tests {
         assert_eq!(cfg.default_frequency, 433_920_000);
         assert!(!text.contains("no keystore directory"), "stale comment");
         assert!(text.contains("keeloq_mfcodes_user") && text.contains("nice_flor_s.bin"));
+    }
+
+    /// `[rtl433]` is off by default (rtl_433 is a program of its own) and looks for `rtl_433` in
+    /// PATH; what the user sets is read, and written back as set.
+    #[test]
+    fn rtl433_settings() {
+        let (cfg, warnings) = parse("");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!cfg.rtl433_enabled);
+        assert_eq!(cfg.rtl433_program, PathBuf::from("rtl_433"));
+
+        let (cfg, warnings) = parse("[rtl433]\nenabled = on\nprogram = /opt/rtl 433/bin/rtl_433\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.rtl433_enabled);
+        assert_eq!(cfg.rtl433_program, PathBuf::from("/opt/rtl 433/bin/rtl_433"));
+
+        let dir = std::env::temp_dir().join(format!("kat_cfg_rtl433_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        cfg.save_to_ini(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (back, warnings) = Config::parse_ini(&text, &dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((back.rtl433_enabled, back.rtl433_program), (true, PathBuf::from("/opt/rtl 433/bin/rtl_433")));
+
+        let (_, warnings) = parse("[rtl433]\nenable = on\n");
+        assert_eq!(warnings, ["config.ini: [rtl433] enable is not a KAT setting; ignored"]);
     }
 
     /// `show_unknown_signals` and `ignore_duplicates` default to on; `research_mode`, the old name

@@ -129,6 +129,8 @@ COMMANDS   (ID: 4  #4  1,3,5  1 3 5  1-5)
   :sort [column] [desc]
                        Sort the list (:sort alone: by
                        ID, the order of arrival)
+  :rtl433 [show|hide]  Sensors rtl_433 found: how many,
+                       list or hide them ([rtl433])
   :delete <ID>|all     Delete captures (u: undo)
   :clear               Delete captures + saved session
   :update              Install the newest KAT (GitHub);
