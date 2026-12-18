@@ -112,14 +112,17 @@ Both are created **owner-only (0600)** because captures hold rolling codes; SQLi
 - **`session_keep`** (config `[session]`, default 10000, `0` = no limit; session.db only): the
   database keeps the newest captures; older ones are deleted as new ones are saved, and at the start
   when the value was lowered. The captures the start does not offer stay in the database: they are
-  changed only by `:clear` or `session_keep`.
+  changed only by `:delete all`, `:clear` or `session_keep`.
 
 The list in memory is not trimmed. When it grows past the store's limit the status bar says so once
 ("The saved session keeps the newest 100 captures (max_captures) …"), so you can export older
 captures you want to keep.
 
 With session.db a capture deleted from the list (`:delete`, `:delete all`) is deleted from the
-database with the next autosave; captures that were not restored are not touched by the list.
+database with the next autosave. `:delete all` also deletes the captures of the database that are
+not in the list (older than the newest `max_captures`, or all of them after the restore was
+declined), at once and for good: its question names them ("Delete all 100 captures and 16 more in
+session.db?"), and `u` brings back only the list's.
 
 ### Restoring
 
@@ -212,9 +215,9 @@ Switching loses no captures:
 `:clear` asks "Delete all N captures and the saved session? (y/n)". **y** empties the list and
 deletes the files of both stores: `session.json` with `session.json.bak`, `session.json.migrated`
 (and `.migrated.2`, …) and any temp file, and `session.db` with its `-wal` and `-shm` files and a `session.db.bak`. Exported
-`.fob` / `.sub` files are not touched. `:delete all` only empties the list; the saved session follows
-with the next autosave (a `session.json.bak` stays, and in session.db the captures that were not
-restored).
+`.fob` / `.sub` files are not touched. `:delete all` empties the list, and the saved session follows
+with the next autosave (a `session.json.bak` stays); with session.db it also deletes the captures
+that are not in the list.
 
 ### Configuration
 

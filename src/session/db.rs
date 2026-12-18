@@ -392,6 +392,12 @@ impl SessionDb {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    /// Captures in the rows before `key`.
+    pub fn count_before(&self, key: i64) -> rusqlite::Result<usize> {
+        let n: i64 = self.conn.query_row("SELECT count(*) FROM captures WHERE key < ?1", [key], |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Delete all but the newest `keep` rows (0 = keep all).
     pub fn prune(&self, keep: usize) -> rusqlite::Result<()> {
         prune_rows(&self.conn, keep).map(|_| ())
@@ -532,6 +538,15 @@ pub fn newest(paths: &SessionPaths, max_captures: usize) -> Result<Option<Loaded
     };
     let s = db.load_newest(max_captures).map_err(|e| e.to_string())?;
     Ok((!s.captures.is_empty()).then_some(s))
+}
+
+/// How many captures session.db holds in the rows before `key` (0 without a session.db). The
+/// database is only read.
+pub fn count_before(paths: &SessionPaths, key: i64) -> Result<usize, String> {
+    match SessionDb::open_read_only(&paths.db).map_err(|e| e.to_string())? {
+        Some(db) => db.count_before(key).map_err(|e| e.to_string()),
+        None => Ok(0),
+    }
 }
 
 // ─── Startup ─────────────────────────────────────────────────────────────────
@@ -784,6 +799,8 @@ pub enum Job {
     Adopt(Vec<(u32, i64)>),
     /// Write this batch.
     Save(SaveBatch),
+    /// Delete the rows before this key: the captures not in the list (`:delete all`).
+    DeleteBefore(i64),
     /// Delete every file that holds saved captures ([`remove_session_files`]).
     Clear,
 }
@@ -819,6 +836,11 @@ impl Writer {
                         let _ = errors.send(format!("session autosave failed: {e}"));
                     }
                 }
+                Job::DeleteBefore(key) => {
+                    if let Err(e) = self.delete_before(key) {
+                        let _ = errors.send(format!("could not delete the captures of session.db not in the list: {e}"));
+                    }
+                }
                 Job::Clear => {
                     // Closing the connection first: SQLite would recreate the files it holds.
                     self.db = None;
@@ -832,14 +854,25 @@ impl Writer {
         }
     }
 
+    /// The writer's database `db` at `path`, opened (and created) on first use.
+    fn open<'a>(db: &'a mut Option<SessionDb>, path: &Path) -> Result<&'a mut SessionDb, String> {
+        if db.is_none() {
+            *db = SessionDb::open(path, true).map_err(|e| e.to_string())?;
+        }
+        db.as_mut().ok_or_else(|| "session.db was not created".to_string())
+    }
+
+    /// Delete the rows before `key`; a capture of the list in one of them is saved anew.
+    fn delete_before(&mut self, key: i64) -> Result<(), String> {
+        let db = Self::open(&mut self.db, &self.paths.db)?;
+        db.conn.execute("DELETE FROM captures WHERE key < ?1", [key]).map_err(|e| e.to_string())?;
+        self.rows.retain(|_, row| *row >= key);
+        Ok(())
+    }
+
     /// One transaction; the rows of the list change only when it commits.
     fn save(&mut self, batch: &SaveBatch) -> Result<(), String> {
-        if self.db.is_none() {
-            self.db = SessionDb::open(&self.paths.db, true).map_err(|e| e.to_string())?;
-        }
-        let Some(db) = self.db.as_mut() else {
-            return Err("session.db was not created".to_string());
-        };
+        let db = Self::open(&mut self.db, &self.paths.db)?;
         let mut rows = self.rows.clone();
         let tx = db.conn.transaction().map_err(|e| e.to_string())?;
         for id in &batch.deletes {
@@ -1048,6 +1081,37 @@ mod tests {
         assert_eq!(ids(&all.captures), vec![1, 2, 3, 5, 6]);
         assert_eq!(all.captures[3].model.as_deref(), Some("Passat"));
         assert_eq!(all.rows[3].key, stored[1].key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_before_deletes_the_captures_not_in_the_list() {
+        let dir = temp_dir("unlisted");
+        let paths = SessionPaths::in_dir(&dir);
+        assert_eq!(count_before(&paths, 1), Ok(0), "no session.db");
+        // An earlier run saved five captures; this one restores the newest two.
+        save_all(&paths, 0, &(1..=5).map(full_capture).collect::<Vec<_>>(), 6);
+        let mut loaded = load(&paths, 2);
+        let stored = std::mem::take(&mut loaded.rows);
+        let oldest_offered = stored[0].key;
+        assert_eq!(count_before(&paths, oldest_offered), Ok(3));
+        let mut list = Vec::new();
+        let mut next = 1;
+        restore_into(&mut list, &mut next, loaded);
+        let mut w = SessionWriter::spawn(paths.clone(), &sqlite(0));
+        w.restored(&list, &stored);
+
+        // `:delete all` after `u`: the three older captures go, the list's stay and still update
+        // their rows.
+        w.delete_before(oldest_offered);
+        list[0].model = Some("Passat".to_string());
+        w.finish(Some((&list, 6)));
+        assert!(w.poll_errors().is_empty());
+
+        let all = load(&paths, 0);
+        assert_eq!(ids(&all.captures), vec![4, 5]);
+        assert_eq!((all.captures[0].model.as_deref(), all.rows[0].key), (Some("Passat"), stored[0].key));
+        assert_eq!(count_before(&paths, oldest_offered), Ok(0));
         let _ = fs::remove_dir_all(&dir);
     }
 

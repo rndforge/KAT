@@ -575,6 +575,16 @@ impl SessionWriter {
         self.note_sent(sent);
     }
 
+    /// Delete session.db's rows before `key`, after the writes queued before: the captures not in
+    /// the list (`:delete all`). Nothing to do for session.json, which holds only the list.
+    pub fn delete_before(&mut self, key: i64) {
+        let Backend::Sqlite { tx, .. } = &mut self.backend else {
+            return;
+        };
+        let sent = send(tx, db::Job::DeleteBefore(key));
+        self.note_sent(sent);
+    }
+
     /// Delete every file that holds saved captures ([`remove_session_files`]), after the writes
     /// queued before; a save queued after it starts afresh.
     pub fn clear(&mut self) {

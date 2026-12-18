@@ -721,25 +721,36 @@ impl App {
     }
 
     /// `:delete all`: ask first (it wiped everything at once, and the autosave then deleted the
-    /// saved session).
+    /// saved session). With session.db it also counts the saved captures not in the list.
     pub(super) fn request_delete_all(&mut self) {
-        if self.captures.is_empty() {
+        let unlisted = self.count_unlisted();
+        if self.captures.is_empty() && unlisted == 0 {
             self.status_message = Some("No captures to delete".to_string());
         } else {
             self.input_mode = InputMode::ConfirmDeleteAll;
         }
     }
 
-    /// Delete every capture (y at the `:delete all` prompt). `u` brings them back; the saved
+    /// Delete every capture (y at the `:delete all` prompt). `u` brings the list's back; the saved
     /// session follows on the next autosave (`:clear` also deletes the session file and backup).
+    /// session.db's captures not in the list are deleted at once, for good.
     fn delete_all_captures(&mut self) {
         let count = self.captures.len();
-        let (removed, _) = remove_where(&mut self.captures, |_| true, None);
-        self.input.undo = removed;
-        self.selected_capture = None;
-        self.status_message = Some(match count {
-            1 => "Deleted the only capture (u: undo)".to_string(),
-            n => format!("Deleted all {n} captures (u: undo)"),
+        if count > 0 {
+            let (removed, _) = remove_where(&mut self.captures, |_| true, None);
+            self.input.undo = removed;
+            self.selected_capture = None;
+        }
+        let unlisted = self.delete_unlisted();
+        let list = match count {
+            0 => None,
+            1 => Some("Deleted the only capture (u: undo)".to_string()),
+            n => Some(format!("Deleted all {n} captures (u: undo)")),
+        };
+        self.status_message = Some(match (list, unlisted) {
+            (Some(list), 0) => list,
+            (Some(list), n) => format!("{list} and {n} more in session.db"),
+            (None, n) => format!("Deleted the {n} capture{} of session.db", crate::plural(n)),
         });
     }
 
