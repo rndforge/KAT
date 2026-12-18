@@ -1180,6 +1180,11 @@ mod tests {
 
         pub struct Fake {
             port: TTYPort,
+            /// Responses go to a dedicated writer thread through this channel instead of being
+            /// written inline, so [`Fake::run`]'s read loop never blocks in `write()` while KAT is
+            /// waiting for us to read its command (a full-duplex peer; see [`Fake::run`]). `None`
+            /// only before the writer thread is started.
+            writer: Option<Sender<Vec<u8>>>,
             rx_script: Vec<u8>,
             refuse_tx: bool,
             presets: bool,
@@ -1191,16 +1196,31 @@ mod tests {
             pub log: Arc<Mutex<Log>>,
         }
 
-        fn write_all(port: &mut TTYPort, mut bytes: &[u8]) -> bool {
+        fn write_all<W: std::io::Write>(port: &mut W, mut bytes: &[u8]) -> bool {
             let end = Instant::now() + Duration::from_secs(10);
             while !bytes.is_empty() && Instant::now() < end {
                 match port.write(bytes) {
                     Ok(n) => bytes = &bytes[n..],
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     Err(_) => return false,
                 }
             }
             bytes.is_empty()
+        }
+
+        /// Drains the fake's responses to its end of the PTY on its own thread, fed by [`Fake::out`].
+        /// Keeping writes off the read loop is what prevents the deadlock where the fake is blocked
+        /// writing a long `rx_raw` stream while KAT, having stopped reading it, waits (in `tcdrain`)
+        /// for the fake to read its stop command. Ends when the sender is dropped or a write fails
+        /// (KAT closed its end).
+        fn run_writer(mut port: TTYPort, rx: Receiver<Vec<u8>>) {
+            for chunk in rx {
+                if !write_all(&mut port, &chunk) {
+                    break;
+                }
+            }
         }
 
         /// The console end for KAT, and the fake running on the other end.
@@ -1256,14 +1276,20 @@ mod tests {
                 tx_devices: Vec::new(),
                 crashed: false,
             }));
-            let fake = Fake { port: ours, rx_script, refuse_tx, presets, subghz_refusal, unplug, radios, log: log.clone() };
+            let fake = Fake { port: ours, writer: None, rx_script, refuse_tx, presets, subghz_refusal, unplug, radios, log: log.clone() };
             let handle = std::thread::spawn(move || fake.run());
             (Box::new(theirs), log, handle)
         }
 
         impl Fake {
             fn out(&mut self, s: &[u8]) -> bool {
-                write_all(&mut self.port, s)
+                match &self.writer {
+                    // Hand the bytes to the writer thread; `false` (channel closed) means it has
+                    // stopped because KAT closed its end, so the read loop should stop too.
+                    Some(tx) => tx.send(s.to_vec()).is_ok(),
+                    // Before the writer thread is started (not reached once `run` is going).
+                    None => write_all(&mut self.port, s),
+                }
             }
 
             fn read_byte(&mut self) -> Option<Option<u8>> {
@@ -1279,7 +1305,24 @@ mod tests {
                 }
             }
 
+            /// Start the writer thread, run the read loop, then stop the writer and wait for it so
+            /// both PTY handles are closed (KAT sees the disconnect) before the returned handle
+            /// completes. Splitting reads from writes is what keeps the fake from deadlocking (see
+            /// [`run_writer`]).
             fn run(mut self) {
+                let clone = match self.port.try_clone_native() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>();
+                self.writer = Some(tx);
+                let writer = std::thread::spawn(move || run_writer(clone, rx));
+                self.read_loop();
+                self.writer = None; // drop the sender so the writer thread finishes
+                let _ = writer.join();
+            }
+
+            fn read_loop(&mut self) {
                 if !self.out(b"\r\nWelcome to Flipper Zero Command Line Interface!\r\n\r\n>: ") {
                     return;
                 }
