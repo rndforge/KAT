@@ -914,7 +914,7 @@ dependencies = [
 [[package]]
 name = "kat-core"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=integration#75b68295f584268534a5098c86c5db2516bf5b23"
+source = "git+https://github.com/rndforge/kat-core?branch=integration#5d174f09a0b3cc74156e3767be6c933fa754c055"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "kat-radio"
 version = "2.5.1"
-source = "git+https://github.com/rndforge/kat-core?branch=integration#75b68295f584268534a5098c86c5db2516bf5b23"
+source = "git+https://github.com/rndforge/kat-core?branch=integration#5d174f09a0b3cc74156e3767be6c933fa754c055"
 dependencies = [
  "anyhow",
  "chrono",
@@ -982,7 +982,7 @@ checksum = "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"
 [[package]]
 name = "libhackrf"
 version = "0.1.1"
-source = "git+https://github.com/rndforge/kat-core?branch=integration#75b68295f584268534a5098c86c5db2516bf5b23"
+source = "git+https://github.com/rndforge/kat-core?branch=integration#5d174f09a0b3cc74156e3767be6c933fa754c055"
 dependencies = [
  "num-complex",
 ]
@@ -1439,7 +1439,7 @@ dependencies = [
 [[package]]
 name = "rtl-sdr-rs"
 version = "0.3.1"
-source = "git+https://github.com/rndforge/kat-core?branch=integration#75b68295f584268534a5098c86c5db2516bf5b23"
+source = "git+https://github.com/rndforge/kat-core?branch=integration#5d174f09a0b3cc74156e3767be6c933fa754c055"
 dependencies = [
  "byteorder",
  "log",
