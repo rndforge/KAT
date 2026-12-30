@@ -75,3 +75,9 @@ lto = true
 # once per version, not with every change to KAT.
 [profile.dev.package.kat-core]
 opt-level = 1
+
+# The kat-core and kat-radio changes this branch needs, from the rndforge fork until a kat-core
+# release has them; this section goes once Cargo.toml names that release.
+[patch."https://github.com/KaraZajac/kat-core"]
+kat-core = { git = "https://github.com/rndforge/kat-core", branch = "feat/kia-denso" }
+kat-radio = { git = "https://github.com/rndforge/kat-core", branch = "feat/kia-denso" }
